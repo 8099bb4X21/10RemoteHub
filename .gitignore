@@ -1,22 +1,9 @@
-__pycache__/
-artifacts/
-desktop/.venv*/
-desktop/build/
-desktop/dist/
-desktop/*.egg-info/
-desktop/native/hid_capture
-.pytest_cache/
 .DS_Store
+__pycache__/
+.pytest_cache/
 .env
 .env.*
 *.p12
 *.pfx
 *.key
-*.pem
-!desktop/remotehub/update-public.pem
-盒子USB抓包原始数据.txt
-Mac上的厂商报告原始数据.txt
-work/logs/
-
-# Local run logs and scratch pages
-/work/
+artifacts/

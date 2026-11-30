@@ -1,0 +1,10 @@
+[package]
+name = "remotehub-codec-msbc"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license = "LGPL-2.1-or-later"
+description = "Pure-Rust mSBC (16 kHz wideband speech SBC) decoder (FFmpeg libavcodec/sbcdec.c derivative)"
+
+[dependencies]
+thiserror.workspace = true

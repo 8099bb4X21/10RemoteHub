@@ -1,87 +1,109 @@
 # 10RemoteHub
 
-把电视遥控器变成 **macOS / Windows** 上的按键面板、九键输入与语音入口：配套 `USB 0416:0602`、系统识别为 HID 键盘／媒体键的 USB 与蓝牙遥控器，以及经外接 USB 蓝牙棒直连的 BLE 语音遥控器。
+**把电视盒遥控器、飞鼠或其他实体遥控器，变成 Mac / Windows 上的快捷键面板、九键输入和语音输入入口。**
 
-- **协议优先，一条接入路径**：在「我的遥控器 → 添加遥控器」试按一次，App 用大白话告诉你这只遥控器属于哪一档（✅ 直接接入 / 🔧 点一下就能接入 / ⚠️ 目前无法自动接入 / ❓ 看不到设备）。随后导入你手里这只遥控器的正面照片，逐个点按键位置并按实体键学习。不限外观和键数，同一只遥控器可同时绑定 USB 接收器和蓝牙。
-- **遥控器麦克风**：内置 `USB 0416:0602`、BLE `FIBER0D`（G.722.1）、BLE `ATV Voice`（IMA-ADPCM）三种语音协议。在照片上标出语音键后，遥控器的声音在本机解码，送入虚拟麦克风交给你选的识别软件；其他遥控器的语音键触发识别软件，使用电脑麦克风。
-- **动作**：每个普通键可设单击、双击、长按，支持快捷键、整键跟手鼠标键、打开/收起应用、打开文件、输入文本（可选自动回车）、多步动作链、3×3 九宫格、键位速查、九键拼音输入、按前台应用自动切换按键层，以及界面控件点击、应用菜单命令与聊天输入框自动聚焦。
-- **隐私**：按键、配置和音频只在本机处理；诊断日志不记录按键历史、文本、录音、序列号或个人路径。
+> 这是 1.0 版（Rust + Tauri 全新重写），目前为测试版 `1.0.0-alpha.55`。上一个正式版是 [0.3.1](https://github.com/yizhixiaoheigou/10RemoteHub/releases/tag/v0.3.1)，其代码保留在 [`v0.3.1` 标签](https://github.com/yizhixiaoheigou/10RemoteHub/tree/v0.3.1)。0.3.x 的配置可直接载入 1.0 并自动迁移。
 
-当前版本 `0.3.1`，依赖基线 Python 3.12 / PySide6 6.12.0。正式发布支持 macOS 14+（Apple 芯片）与 Windows 10/11 x64；Linux 支持已在源码主干并通过离屏测试，尚未真机验证，暂不提供 Linux 安装包。
+## 你的遥控器属于哪一类
 
-本仓库是最新版本的独立源码快照，不含开发仓库的旧历史。安装前请阅读对应平台说明，并核对发布页的 `SHA256SUMS`。
+添加遥控器时 App 会告诉你属于第几类。四类的做法只差第一步：
 
-## 界面预览
+| 类 | 是什么样的遥控器 | 怎么接 | 实测过的 |
+|---|---|---|---|
+| 1. 2.4G 接收器遥控器 | 自带一个 USB 小接收器 | 插上接收器（单独买的接收器先和遥控器配对）；Windows 上点一次「让 App 接管这个接收器」 | 运营商机顶盒配套的 2.4G 语音遥控器 `0416:0602` |
+| 2. 标准蓝牙遥控器 | 飞鼠、蓝牙键盘，配对后每个键都有反应 | 在系统蓝牙里配对 | 蓝牙飞鼠 `620A:0407` |
+| 3. 系统读不全的蓝牙遥控器 | 能配对，但只有部分键有反应 | 配对后按提示装一次补键组件（Windows 需重启一次） | 谷歌遥控器 `18D1:9450` |
+| 4. 蓝牙棒直连遥控器 | 电脑自带蓝牙连不上，或收不全声音 | 插一只外接 USB 蓝牙棒，在「外接 USB 蓝牙棒直连」扫描连接（Windows 首次需点「切换为直连」） | 运营商 BLE 机顶盒遥控器 `0416:0300`、小米万能遥控器 `2717:32B8` |
 
-按键映射：选择遥控器上的按键，再设置单击、双击或长按动作。
+2.4G 接收器和蓝牙棒长得都像一个 USB 小插头，但不是一回事：2.4G 接收器是遥控器自带、和它配好对的，只认这一只遥控器（第 1 类）；蓝牙棒是另外买的通用 USB 蓝牙适配器，给第 3、4 类蓝牙遥控器用。2.4G 接收器不能当蓝牙棒用，蓝牙棒也收不到 2.4G 遥控器的信号。
 
-![按键映射界面，显示未分配的示例配置](desktop/docs/screenshots/mapping.png)
+暂不支持：红外遥控器（电脑收不到红外光）；用私有格式通信、App 还解不出来的遥控器。
 
-语音设置：选择声音来源、遥控器操作方式和识别软件快捷键。
+各平台的实测状态、语音格式和详细步骤见 [遥控器四类说明](v1/docs/REMOTE-TYPES.md)。
 
-![macOS 语音设置界面](desktop/docs/screenshots/voice.png)
+## 能做什么
 
-截图为 macOS 界面与示例配置，不代表设备已连接。
+- **拍照学键，不限型号**：导入遥控器正面照片（可拖四个角把照片摆正），在照片上点一下按键位置、再按一下手里对应的键，就学会了这颗键。
+- **快捷键与效率动作**：单击 / 双击 / 长按分别设置，按住连发；按前台应用自动切换按键方案；输入文本、九宫格面板、九键中文输入、多步动作链、鼠标按键、点击应用菜单和界面控件，以及 macOS 快捷指令。
+- **用遥控器的麦克风说话**：App 认得 `0416:0602`、`FIBER0D`、`ATV Voice`、HID mSBC 四种语音格式，在本机解码后通过虚拟麦克风交给你常用的语音输入法（微信输入法 / 豆包 / 讯飞 / 系统听写）。
+- **没有麦克风也能语音输入**：语音键用来唤起输入法，用电脑麦克风说话。
+- **AI 协助**：卡住时点「复制给 AI 的求助」，AI 会按 [v1/SKILL.md](v1/SKILL.md) 判断遥控器类型、一步步找出卡在哪；随包附带命令行工具 `10remotehub-cli`，AI 可以用它安全地读写按键设置。
 
-## 安装使用
+## 安装
 
-从 [GitHub Releases](https://github.com/yizhixiaoheigou/10RemoteHub/releases) 下载对应平台的发布包，并核对同页的 `SHA256SUMS`。
+| 系统 | 安装包 | 说明 |
+|---|---|---|
+| macOS（Apple 芯片） | `10RemoteHub-<版本>-macos-arm64-Setup.pkg` | 双击，输一次密码，主程序、读取组件和虚拟麦克风一起装好。第一次打开按引导开启「辅助功能」和「输入监控」。需要 macOS 12 或更新 |
+| macOS（Intel） | `10RemoteHub-<版本>-macos-x64-Setup.pkg` | 同上 |
+| Windows 10 / 11（64 位） | `10RemoteHub-<版本>-win-x64-Setup.exe` | 双击安装，先看「安装说明」同意页。会一并装好虚拟麦克风 VB-CABLE 和补键组件，并保留你原来的默认扬声器和麦克风 |
 
-- **macOS**（[安装、授权、语音、更新与卸载](desktop/INSTALL-macOS.md)）：主程序拖进「应用程序」，授予「辅助功能」；通用 USB / 蓝牙遥控器再授予「输入监控」。使用配套 `0416:0602` 时安装「读取组件」，要用遥控器麦克风再装「虚拟麦克风」。添加遥控器后，App 会列出还差哪几步。
-- **Windows**（[解压运行、接管接收器、蓝牙棒直连、语音与卸载](desktop/INSTALL-Windows.md)）：解压即用，通用 HID 遥控器免装驱动。
-  - 系统读不全的 USB 接收器（如 `0416:0602` 的 `#` 键与遥控器麦克风），在添加窗口选中它点「让 App 接管这个接收器」，App 换上 Windows 自带的 WinUSB 驱动，不需要 Zadig，可随时一键恢复。
-  - Windows 自带蓝牙读不了的 BLE 遥控器，插一只外接 USB 蓝牙棒，在添加窗口一键切换为直连模式。
-  - 使用遥控器麦克风时需另装 VB-CABLE。
+- 不确定 Mac 是哪种芯片：左上角苹果菜单 →「关于本机」，写「芯片 Apple M…」选 arm64，写「处理器 Intel…」选 x64。
+- 测试版安装包：Mac 包是项目自签名，没有经过 Apple 公证，被拦下时到「系统设置 → 隐私与安全性」点「仍要打开」；Windows 包未签名，出现 Windows 保护提示时点「更多信息 → 仍要运行」。
+- Windows 安装包内置原版标准 VB-CABLE（来源 [www.vb-cable.com](https://vb-audio.com/Cable/)）。VB-CABLE is a donationware, all participations are welcome. ——它是 VB-Audio 的捐赠软件，觉得好用可以去官网捐赠；在公司、学校等机构批量部署时，需按 VB-Audio 条款购买授权。
 
-添加遥控器后若卡住，见 [常见问题](desktop/TROUBLESHOOTING.md) 与 [遥控器适配说明](desktop/docs/REMOTE-ADAPTATION.md)。
+## 三步开始用
 
-## 从源码验证
+1. **打开 App**：关掉窗口后 App 留在菜单栏（Windows 为任务栏右下角托盘）继续工作；要退出请点该图标 →「退出」。
+2. **添加遥控器**：「我的遥控器 → 添加遥控器」，选中设备 → 按一下遥控器测试通信 → 导入照片，逐个学键。
+3. **设置动作和语音**：在「按键映射」里点照片上的键，在右侧选动作，选完立即生效；在「语音设置」里选麦克风来源，并把语音输入法正在用的快捷键录进来（Windows 版豆包会拦截模拟快捷键，Windows 上建议用微信输入法、讯飞或系统听写）。
 
-macOS（Apple 芯片；Intel Mac 换成 `requirements-macos-x86_64.lock`）：
+## 让 AI 带你装
 
-```sh
-cd desktop
-python3.12 -m venv .venv
-.venv/bin/python -m pip install --upgrade 'pip>=26.2'
-.venv/bin/python -m pip install --no-deps --require-hashes -r requirements-macos-arm64.lock
-.venv/bin/python -m pip install --no-deps --no-build-isolation -e .
-.venv/bin/python scripts/verify.py --output ../artifacts/verification-macos.json
+可以把下面这段交给 AI 助手：
+
+```text
+请按 10RemoteHub 的 README 与 v1/SKILL.md，一步一步帮我安装和接入遥控器。
+先确认我的系统（macOS 芯片类型 / Windows 版本），再按 SKILL.md 第 4 节判断我的遥控器属于四类中的哪一类，按第 5 节一步步排查卡在哪。
+每次只给我一个能当场核对的步骤并等我反馈，不要假装执行。
+系统权限、管理员密码和安装器确认由我本人完成；不要关闭系统安全检查。
+不要收集或上传按键内容、语音、完整配置和个人路径。
 ```
 
-Windows PowerShell：
+## 需要哪些权限
 
-```powershell
-cd desktop
-py -3.12 -m venv .venv
-.\.venv\Scripts\python.exe -m pip install --upgrade "pip>=26.2"
-.\.venv\Scripts\python.exe -m pip install --no-deps --require-hashes -r requirements-windows-x64.lock
-.\.venv\Scripts\python.exe -m pip install --no-deps --no-build-isolation -e .
-.\.venv\Scripts\python.exe scripts\verify.py --output ..\artifacts\verification-windows.json
-```
+| 系统 | 权限 / 组件 | 用途 | 什么时候需要 |
+|---|---|---|---|
+| macOS | 辅助功能 | 执行映射：发送按键、控制窗口、点击菜单和控件 | 必需 |
+| macOS | 输入监控 | 添加时试按，以及读取第 2、3 类蓝牙遥控器 | 第 2、3 类必需 |
+| macOS | 蓝牙 | 经电脑自带蓝牙收第 3 类遥控器的声音 | 用第 3 类遥控器麦克风时 |
+| macOS | 读取组件（安装包自带） | 接管第 1 类接收器，读取全部按键和麦克风 | 第 1 类 |
+| macOS | 补键组件（蓝牙日志描述文件） | 补回系统丢掉的按键，可在「设备管理」移除 | 第 3 类 |
+| macOS | 虚拟麦克风（安装包自带） | 把遥控器麦克风交给输入法 | 用遥控器麦克风时 |
+| Windows | 接管接收器（系统自带 WinUSB，需管理员授权） | 读取第 1 类接收器的全部按键与麦克风；接管后 App 不运行时这只遥控器不能用，可随时恢复系统驱动 | 第 1 类 |
+| Windows | 补键组件（系统服务，安装包自带） | 补回系统丢掉的按键与收音。它会打开系统蓝牙的完整数据记录，有管理员权限的程序能读到全部蓝牙原始数据；卸载时移除并关闭 | 第 3 类 |
+| Windows | 外接 USB 蓝牙棒直连（系统自带 WinUSB，需管理员授权） | App 独占这只蓝牙棒直接连遥控器，电脑自带蓝牙不受影响；可随时在通用设置还原，卸载时自动还原 | 第 4 类 |
+| Windows | VB-CABLE（安装包自带） | 虚拟麦克风，把遥控器麦克风交给输入法 | 用遥控器麦克风时 |
 
-lock 文件已列出全部依赖及哈希，所以用 `--no-deps` 安装：Bumble 精确要求 `libusb-package==1.0.26.4`，而 lock 保留 `1.0.30.0`。Linux 开发环境使用 `requirements-linux-x86_64.lock` 运行同一套 `scripts/verify.py`，见 [INSTALL-Linux.md](desktop/INSTALL-Linux.md)。
+## 隐私
 
-离屏测试使用模拟设备和临时配置，不安装组件、不接管物理 USB，也不改系统音频设置。签名身份、许可材料与构建流程见 [RELEASE.md](desktop/RELEASE.md)。
+- 按键、配置和声音都在本机处理，不上传。
+- 不保存录音。只有你在语音设置里打开「录下遥控器的声音」（排障用，仅 Windows，重启后自动关闭）时，才在本机保存最近几次说话的录音。
+- 日志只记录连接事件、状态码、数据量和错误类型，不记录按键内容、聊天文字、声音和识别出的文字。
+- 不修改输入法的设置，不改系统默认扬声器。
+- 说话期间会**临时**把系统默认麦克风切到虚拟麦克风，说完立即切回（中途你手动换了麦克风就以你的选择为准）；Windows 上还会在说话期间暂时静音其他往虚拟麦克风里放声音的程序，说完恢复。这些改动都先记在本机，App 意外退出后下次启动会自动恢复。
 
-## 实机验证范围
+## 更新与卸载
 
-- **已实机验证**：`0416:0602` 的按键、遥控器麦克风与九键拼音输入（macOS arm64、Windows 11 x64；含 macOS `0.3.0` 照片学键、「完成设置」清单、安装虚拟麦一键重开 App，以及 Windows `0.3.1` 软件内一键接管接收器）；macOS 上蓝牙飞鼠 `620A:0407` 的照片学键、原按键屏蔽与多遥控器切换（`0.3.0`）；Windows 上经外接蓝牙棒 `0BDA:8771` 直连 `0416:0300` / `FIBER0D` 的照片学键、按键与实时语音（`0.3.0`）。
-- **待实机验证**：Windows 下非 `0416:0602` 普通未知 2.4G 接收器的一键接管与 15 秒自动恢复、Windows 通用共享 HID 原按键屏蔽；macOS 读取组件空闲同步（长时闲置专项）；macOS 与 Linux 上的蓝牙棒直连；BLE `ATV Voice` 真机；Intel Mac 与 Linux 整体。离屏自动化结果不等于真机验收。
-- 不承诺「任意遥控器即插即用」：只暴露厂商私有协议的设备会停在「⚠️ 目前无法自动接入」，并提供「复制给 AI 的求助」以便二次适配。
+- **更新**：下载新版本安装包直接安装，配置自动保留；Windows 上已接管的接收器和蓝牙棒直连状态也会保留。
+- **卸载（Windows）**：在「设置 → 应用」里卸载 10RemoteHub，会还原接收器驱动、蓝牙棒和补键组件。VB-CABLE 不会随之卸载；不需要时从 VB-Audio 官网下载 VB-CABLE 安装程序，以管理员身份运行后点「Remove Driver」。
+- **卸载（macOS）**：App 里的卸载入口还没做好。需要时在终端运行源码里的 [`v1/apps/desktop/packaging/macos/uninstall_macos.sh`](v1/apps/desktop/packaging/macos/uninstall_macos.sh)：删除主程序、读取组件和虚拟麦克风（会让系统声音中断一两秒），默认保留配置，加 `--purge-config` 则把配置备份后移走。补键组件描述文件需另在「系统设置 → 通用 → 设备管理」里移除。
 
-## 使用与开发资料
+## 限制
 
-- [版本更新日志](CHANGELOG.md)
-- [遥控器适配与边界说明](desktop/docs/REMOTE-ADAPTATION.md) · [接入流程图](desktop/docs/REMOTE-ADAPTATION-FLOW.html) · [接入记录表](desktop/docs/REMOTE-RECORD-TEMPLATE.md)
-- [macOS 安装与权限](desktop/INSTALL-macOS.md) · [Windows 安装与第三方组件](desktop/INSTALL-Windows.md) · [Windows 架构与验收说明](desktop/docs/WINDOWS-TESTING.md) · [Linux 源码适配说明（待真机验证）](desktop/INSTALL-Linux.md)
-- [常见问题](desktop/TROUBLESHOOTING.md) · [`0416:0602` 内置按键表](desktop/KEYMAP.md) · [架构](desktop/ARCHITECTURE.md) · [平台动作矩阵](desktop/docs/PLATFORM-ACTIONS.md)
-- AI 助手操作说明：[SKILL.md](SKILL.md)（含命令行工具 `10remotehub-cli`）
-- [参与开发](CONTRIBUTING.md) · [安全报告](SECURITY.md)
+- 不承诺「任何遥控器即插即用」：厂商私有接口的设备会停在「⚠️ 目前无法自动接入」，并给出可以尝试的办法和「复制给 AI 的求助」。
+- App 认不得语音格式的遥控器，只能用电脑麦克风说话。
+- Windows 上普通权限运行的 App 无法向管理员权限的前台窗口发送按键（系统限制）。
+- 测试版：Intel Mac 安装包还没有在 Intel Mac 上实机安装过；`620A:0407` 在 Windows 上未测。
+- 不提供 Linux 安装包；Android / iOS 只有雏形。
 
-macOS 的读取组件与可选虚拟麦克风由用户通过标准安装器安装。Windows 的 VB-CABLE 由用户向原提供者获取，本项目不附带。
+## 开发
+
+- 架构与各模块职责：[v1/ARCHITECTURE.md](v1/ARCHITECTURE.md)；与 0.3.1 的功能对照：[v1/docs/PARITY-0.3.1.md](v1/docs/PARITY-0.3.1.md)
+- 遥控器四类与实测状态：[v1/docs/REMOTE-TYPES.md](v1/docs/REMOTE-TYPES.md)；AI 协作与排障步骤：[v1/SKILL.md](v1/SKILL.md)
+- 版本更新记录：[CHANGELOG.md](CHANGELOG.md)
+- 参与开发：[CONTRIBUTING.md](CONTRIBUTING.md)；安全报告：[SECURITY.md](SECURITY.md)
+- 0.3.1 的代码与文档：[`v0.3.1` 标签](https://github.com/yizhixiaoheigou/10RemoteHub/tree/v0.3.1)
 
 ## 许可
 
-项目原创代码采用 [MIT](LICENSE)。内置 Python 音频解码器沿用 LGPL-2.1-or-later，Apple 示例、Bumble 及其他第三方代码保留各自许可，MIT 不覆盖这些组件。详见 [第三方声明](desktop/THIRD_PARTY_NOTICES.txt)、[内置解码器来源](desktop/remotehub/codec/NOTICE.md) 和 [对应源码 / 修改版说明](desktop/licenses/SOURCE.md)。
-
-当前遥控器图为程序生成的示意图；源码快照不含旧照片、个人诊断日志、配置或闭源解码器实验。`SOURCE-INVENTORY.json` 记录快照中各文件的 SHA-256。
+本项目代码以 MIT 许可发布，见 [LICENSE](LICENSE)。其中两个语音解码器按 LGPL-2.1-or-later 发布并独立成 crate：G.722.1 解码器（[v1/crates/codec-g7221](v1/crates/codec-g7221/NOTICE.md)）和移植自 FFmpeg 的 mSBC 解码器（[v1/crates/codec-msbc](v1/crates/codec-msbc/NOTICE.md)）。Mac 安装包内的 libusb 按 LGPL-2.1 使用并附带其许可文件；Windows 安装包原样内置 VB-CABLE（VB-Audio 捐赠软件，见上文）。各组件的许可文本随安装包附带，第三方依赖清单见 `THIRD_PARTY_NOTICES.txt`（安装包内与发布页附件）。

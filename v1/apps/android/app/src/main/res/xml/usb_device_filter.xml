@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- USB 0416:0602 dedicated receiver -->
+    <usb-device vendor-id="1046" product-id="1538" />
+    <!-- Generic USB HID class (3) receivers -->
+    <usb-device class="3" />
+</resources>

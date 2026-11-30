@@ -1,0 +1,17 @@
+[package]
+name = "remotehub-win-driver-service"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license = "MIT"
+description = "Lightweight Windows install-time takeover & uninstall-restore helper service (10RemoteHubDriverService)"
+
+[[bin]]
+name = "10RemoteHubDriverService"
+path = "src/main.rs"
+
+[dependencies]
+remotehub-hal-windows = { path = "../hal-windows" }
+clap.workspace = true
+serde_json.workspace = true
+sha2.workspace = true

@@ -1,0 +1,9 @@
+[package]
+name = "remotehub-codec-adpcm"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license = "MIT"
+description = "Pure-Rust Intel/DVI IMA-ADPCM decoder and 8k->16k upsampler for BLE ATV Voice remotes"
+
+[dependencies]

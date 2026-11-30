@@ -1,0 +1,16 @@
+[package]
+name = "remotehub-ffi"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license = "MIT"
+description = "Mobile FFI facade (Android Kotlin & iOS Swift) over remotehub-core"
+
+[lib]
+crate-type = ["rlib", "staticlib", "cdylib"]
+
+[dependencies]
+remotehub-core = { path = "../core" }
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true

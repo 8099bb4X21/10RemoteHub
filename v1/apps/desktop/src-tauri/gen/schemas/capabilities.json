@@ -1,0 +1,1 @@
+{"default":{"identifier":"default","description":"Default capability for 10RemoteHub main window","local":true,"windows":["main","hud"],"permissions":["core:default"]}}

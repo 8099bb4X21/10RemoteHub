@@ -1,0 +1,85 @@
+{
+  "$schema": "https://schema.tauri.app/config/2",
+  "productName": "10RemoteHub",
+  "version": "1.0.0-alpha.55",
+  "identifier": "org.remotehub.desktop",
+  "build": {
+    "beforeDevCommand": "pnpm dev",
+    "devUrl": "http://localhost:1420",
+    "beforeBuildCommand": "pnpm build",
+    "frontendDist": "../dist"
+  },
+  "app": {
+    "macOSPrivateApi": true,
+    "windows": [
+      {
+        "label": "main",
+        "title": "10RemoteHub · 遥控器与语音",
+        "width": 1280,
+        "height": 840,
+        "minWidth": 1160,
+        "minHeight": 700,
+        "resizable": true
+      },
+      {
+        "label": "hud",
+        "url": "index.html#hud",
+        "title": "10RemoteHub 浮窗",
+        "width": 560,
+        "height": 420,
+        "resizable": false,
+        "decorations": false,
+        "transparent": true,
+        "shadow": false,
+        "alwaysOnTop": true,
+        "skipTaskbar": true,
+        "focus": false,
+        "focusable": false,
+        "acceptFirstMouse": true,
+        "visible": false
+      }
+    ],
+    "security": {
+      "csp": "default-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:"
+    }
+  },
+  "bundle": {
+    "active": true,
+    "targets": ["app", "nsis", "deb"],
+    "resources": [
+      "resources/pinyin-simp-dictionary.txt",
+      "resources/LICENSE-pinyin-simp.txt",
+      "resources/AUTHORS-pinyin-simp.txt",
+      "resources/NOTICE-codec-g7221.md",
+      "resources/NOTICE-codec-msbc.md",
+      "resources/COPYING.LGPLv2.1",
+      "resources/NOTICE-bt-dongle-firmware.txt",
+      "resources/THIRD_PARTY_NOTICES.txt",
+      "resources/RemoteHub-BluetoothLogging.mobileconfig"
+    ],
+    "icon": [
+      "icons/32x32.png",
+      "icons/128x128.png",
+      "icons/128x128@2x.png",
+      "icons/icon.icns",
+      "icons/icon.ico"
+    ],
+    "macOS": {
+      "minimumSystemVersion": "12.0"
+    },
+    "windows": {
+      "nsis": {
+        "installMode": "perMachine",
+        "installerIcon": "icons/icon.ico",
+        "installerHooks": "nsis/hooks.nsh",
+        "languages": ["SimpChinese", "English"],
+        "displayLanguageSelector": false
+      }
+    },
+    "linux": {
+      "deb": {
+        "postInstallScript": "../packaging/linux/postinst"
+      }
+    }
+  }
+}

@@ -1,0 +1,12 @@
+[package]
+name = "remotehub-hal-linux"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license = "MIT"
+description = "Linux & Android-Root HAL for 10RemoteHub 1.0: evdev EVIOCGRAB, uinput mapping, and udev rules generator"
+
+[dependencies]
+remotehub-core = { path = "../core" }
+serde.workspace = true
+thiserror.workspace = true

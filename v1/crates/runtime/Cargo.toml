@@ -1,0 +1,15 @@
+[package]
+name = "remotehub-runtime"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license = "MIT"
+description = "Cross-platform desktop runtime orchestrator for 10RemoteHub 1.0: actions, macros, overlays, voice session, app layers, and online CLI IPC"
+
+[dependencies]
+remotehub-core = { path = "../core" }
+nusb.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+uuid.workspace = true

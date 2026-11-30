@@ -1,0 +1,22 @@
+[package]
+name = "remotehub-hal-macos"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license = "MIT"
+description = "macOS HAL for 10RemoteHub 1.0: hidutil suppression, Shortcuts runner, audio plugin check, and lightweight Unix-socket helper"
+
+[[bin]]
+name = "remotehub-mac-helper"
+path = "src/bin/remotehub_mac_helper.rs"
+
+[features]
+mapping-e2e = []
+
+[dependencies]
+remotehub-codec-g7221 = { path = "../codec-g7221" }
+remotehub-core = { path = "../core" }
+remotehub-runtime = { path = "../runtime" }
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true

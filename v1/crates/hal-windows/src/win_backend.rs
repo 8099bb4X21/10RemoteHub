@@ -1,0 +1,2160 @@
+//! Complete Windows `PlatformBackend` implementation + live SetupAPI/cfgmgr32 driver backend.
+
+use crate::win_audio::WinAudioBridge;
+use crate::win_hid_live::enumerate_win_hid_devices;
+use crate::win_keys::{
+    win_mouse_button, win_mouse_double_click, win_scroll, win_send_keys, win_send_media,
+    win_tap_keys, win_type_text,
+};
+use crate::win_uia::{
+    win_focus_chat_input, win_list_app_menus, win_list_running_apps, win_pick_path_dialog,
+    win_pick_ui_element, win_probe_ui_element, win_run_app_menu, win_run_ui_element,
+};
+#[cfg(target_os = "windows")]
+use crate::winusb_ops::{
+    LEGACY_SHARED_INTERFACE_GUID, MANAGED_REGISTRY_TAG, WinUsbBackend, WinUsbError,
+    interface_guid_for,
+};
+use remotehub_core::model::{MouseAction, UiElementOp, UiElementSpec};
+use remotehub_runtime::{
+    AppMenuEntry, DetectedDevice, PermissionsSnapshot, PickedUiElement, PlatformBackend,
+    RunningAppInfo, WindowOp, scan_usb_devices_readonly,
+};
+use std::collections::BTreeMap;
+use std::process::Command;
+use std::sync::{Arc, Mutex};
+
+/// Desktop and taskbar windows: WM_CLOSE there opens the shutdown dialog.
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+fn is_shell_window_class(class: &str) -> bool {
+    matches!(
+        class,
+        "Progman" | "WorkerW" | "Shell_TrayWnd" | "Shell_SecondaryTrayWnd"
+    )
+}
+
+/// Processes hosting windows of other programs or of the shell (v0.3.1 `WinWindows.quit`):
+/// closing every window of the process would hit unrelated windows.
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+fn is_system_host_exe(exe: &str) -> bool {
+    matches!(
+        exe.to_ascii_lowercase().as_str(),
+        "explorer.exe" | "applicationframehost.exe" | "shellexperiencehost.exe" | "winlogon.exe"
+    )
+}
+
+#[cfg(target_os = "windows")]
+mod native {
+    use super::*;
+    use std::ffi::OsStr;
+    use std::os::windows::ffi::OsStrExt;
+    use std::ptr;
+    use windows_sys::Win32::Devices::DeviceAndDriverInstallation::{
+        CM_Disable_DevNode, CM_Enable_DevNode, CM_GET_DEVICE_INTERFACE_LIST_PRESENT,
+        CM_Get_DevNode_Status,
+        CM_GETIDLIST_FILTER_PRESENT, CM_Get_Device_ID_List_SizeW, CM_Get_Device_ID_ListW,
+        CM_Get_Device_Interface_List_SizeW, CM_Get_Device_Interface_ListW, CM_Get_Device_IDW,
+        CM_Get_Parent, CM_Locate_DevNodeW, CM_LOCATE_DEVNODE_NORMAL, CR_SUCCESS, DI_ENUMSINGLEINF,
+        DI_FLAGSEX_ALLOWEXCLUDEDDRVS, DIOD_INHERIT_CLASSDRVS, DiInstallDevice, SP_DEVINFO_DATA,
+        SP_DEVINSTALL_PARAMS_W, SP_DRVINFO_DATA_V2_W, SP_DRVINFO_DETAIL_DATA_W, SPDIT_CLASSDRIVER,
+        SetupDiBuildDriverInfoList, SetupDiCreateDeviceInfoList, SetupDiDestroyDeviceInfoList,
+        SetupDiEnumDriverInfoW, SetupDiGetDeviceInstallParamsW, SetupDiGetDriverInfoDetailW,
+        SetupDiOpenDeviceInfoW, SetupDiSetDeviceInstallParamsW, SetupDiSetSelectedDriverW,
+        SPDIT_COMPATDRIVER, SetupDiGetSelectedDriverW, SetupDiSelectBestCompatDrv,
+    };
+    use windows_sys::Win32::Foundation::{
+        CloseHandle, ERROR_CANCELLED, GENERIC_READ, GENERIC_WRITE, GetLastError,
+        INVALID_HANDLE_VALUE,
+    };
+    use windows_sys::Win32::Storage::FileSystem::{
+        CreateFileW, FILE_FLAG_OVERLAPPED, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING,
+    };
+    use windows_sys::Win32::System::Registry::{
+        HKEY, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, KEY_READ, REG_DWORD, REG_MULTI_SZ, REG_SZ,
+        RegCloseKey, RegCreateKeyW, RegDeleteValueW, RegOpenKeyExW, RegQueryValueExW,
+        RegSetValueExW,
+    };
+    use windows_sys::Win32::System::Shutdown::LockWorkStation;
+    use windows_sys::Win32::System::Threading::{
+        AttachThreadInput, GetCurrentThreadId, GetExitCodeProcess, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
+        QueryFullProcessImageNameW, WaitForSingleObject,
+    };
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
+        GetAsyncKeyState, VK_CONTROL, VK_LWIN, VK_MENU, VK_RWIN, VK_SHIFT,
+    };
+    use windows_sys::Win32::UI::Shell::{
+        SEE_MASK_NOCLOSEPROCESS, SHELLEXECUTEINFOW, ShellExecuteExW, ShellExecuteW,
+    };
+    use windows_sys::Win32::Foundation::{BOOL, ERROR_ACCESS_DENIED, HWND, LPARAM};
+    use windows_sys::Win32::Graphics::Dwm::{DWMWA_CLOAKED, DwmGetWindowAttribute};
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        EnumWindows, GW_OWNER, GWL_EXSTYLE, GetClassNameW, GetForegroundWindow, GetWindow,
+        GetWindowLongW, GetWindowThreadProcessId, IsIconic, IsWindowVisible, PostMessageW,
+        SW_HIDE, SW_MINIMIZE, SW_RESTORE, SW_SHOWNORMAL, SetForegroundWindow, ShowWindow,
+        ShowWindowAsync, WM_CLOSE, WS_EX_APPWINDOW, WS_EX_TOOLWINDOW,
+    };
+
+    fn to_wide(s: &str) -> Vec<u16> {
+        OsStr::new(s).encode_wide().chain(Some(0)).collect()
+    }
+
+    fn from_wide_nul(buf: &[u16]) -> String {
+        let len = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+        String::from_utf16_lossy(&buf[..len])
+    }
+
+    pub fn foreground_exe_id() -> Option<String> {
+        let hwnd = unsafe { GetForegroundWindow() };
+        if hwnd.is_null() {
+            return None;
+        }
+        let mut pid: u32 = 0;
+        unsafe { GetWindowThreadProcessId(hwnd, &mut pid) };
+        if pid == 0 {
+            return None;
+        }
+        exe_name_for_pid(pid).map(|name| format!("exe:{name}"))
+    }
+
+    fn exe_name_for_pid(pid: u32) -> Option<String> {
+        unsafe {
+            let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+            if handle.is_null() {
+                return None;
+            }
+            let mut buf = vec![0u16; 512];
+            let mut size = buf.len() as u32;
+            let ok = QueryFullProcessImageNameW(handle, 0, buf.as_mut_ptr(), &mut size);
+            CloseHandle(handle);
+            if ok == 0 || size == 0 {
+                return None;
+            }
+            let full = String::from_utf16_lossy(&buf[..size as usize]);
+            Some(
+                std::path::Path::new(&full)
+                    .file_name()?
+                    .to_string_lossy()
+                    .to_ascii_lowercase(),
+            )
+        }
+    }
+
+    fn class_name(hwnd: HWND) -> String {
+        let mut buf = [0u16; 128];
+        let n = unsafe { GetClassNameW(hwnd, buf.as_mut_ptr(), buf.len() as i32) };
+        String::from_utf16_lossy(&buf[..n.max(0) as usize])
+    }
+
+    /// v0.3.1 `WinWindows._eligible`: a visible, uncloaked application window, not a tool
+    /// palette or an owned dialog.
+    fn is_app_window(hwnd: HWND) -> bool {
+        unsafe {
+            if IsWindowVisible(hwnd) == 0 {
+                return false;
+            }
+            let ex = GetWindowLongW(hwnd, GWL_EXSTYLE) as u32;
+            if ex & WS_EX_TOOLWINDOW != 0 {
+                return false;
+            }
+            if !GetWindow(hwnd, GW_OWNER).is_null() && ex & WS_EX_APPWINDOW == 0 {
+                return false;
+            }
+            let mut cloaked: u32 = 0;
+            let hr = DwmGetWindowAttribute(
+                hwnd,
+                DWMWA_CLOAKED as _,
+                (&mut cloaked as *mut u32).cast(),
+                std::mem::size_of::<u32>() as u32,
+            );
+            !(hr == 0 && cloaked != 0)
+        }
+    }
+
+    /// The foreground window and its process, refusing this app and the desktop / taskbar;
+    /// `verb` names the operation in the refusal (关闭 / 收起).
+    fn closable_foreground(verb: &str) -> Result<(HWND, u32), String> {
+        let hwnd = unsafe { GetForegroundWindow() };
+        if hwnd.is_null() {
+            return Err(format!("没有可{verb}的前台窗口"));
+        }
+        let mut pid: u32 = 0;
+        unsafe { GetWindowThreadProcessId(hwnd, &mut pid) };
+        if pid == 0 {
+            return Err(format!("没有可{verb}的前台窗口"));
+        }
+        if pid == std::process::id() {
+            return Err(format!("当前前台是本软件；请切到要{verb}的应用后再按遥控器"));
+        }
+        if super::is_shell_window_class(&class_name(hwnd)) {
+            return Err(format!("桌面和任务栏不能通过遥控器{verb}"));
+        }
+        Ok((hwnd, pid))
+    }
+
+    fn post_close(hwnd: HWND) -> Result<(), String> {
+        if unsafe { PostMessageW(hwnd, WM_CLOSE, 0, 0) } != 0 {
+            return Ok(());
+        }
+        if unsafe { GetLastError() } == ERROR_ACCESS_DENIED {
+            return Err("当前前台窗口以管理员权限运行，普通权限程序无法关闭它".to_string());
+        }
+        Err("窗口未接受关闭请求".to_string())
+    }
+
+    /// 关闭当前窗口: ask the foreground window to close (WM_CLOSE keeps its save prompt).
+    pub fn close_foreground_window() -> Result<(), String> {
+        let (hwnd, _) = closable_foreground("关闭")?;
+        post_close(hwnd)
+    }
+
+    /// 退出当前应用 (v0.3.1 `WinWindows.quit`): ask every window of the foreground process to
+    /// close. Each shows its own unsaved-document prompt; apps set to stay in the tray may keep
+    /// running in the background. Shell-hosted windows only get 「关闭当前窗口」.
+    pub fn quit_foreground_app() -> Result<(), String> {
+        let (hwnd, pid) = closable_foreground("关闭")?;
+        if exe_name_for_pid(pid).is_some_and(|exe| super::is_system_host_exe(&exe)) {
+            return Err("此窗口由系统宿主管理，请使用「关闭当前窗口」".to_string());
+        }
+        struct Search {
+            pid: u32,
+            found: Vec<HWND>,
+        }
+        unsafe extern "system" fn each(hwnd: HWND, lparam: LPARAM) -> BOOL {
+            let search = unsafe { &mut *(lparam as *mut Search) };
+            let mut pid: u32 = 0;
+            unsafe { GetWindowThreadProcessId(hwnd, &mut pid) };
+            if pid == search.pid && is_app_window(hwnd) {
+                search.found.push(hwnd);
+            }
+            1
+        }
+        let mut search = Search { pid, found: Vec::new() };
+        unsafe { EnumWindows(Some(each), (&mut search as *mut Search) as LPARAM) };
+        if !search.found.contains(&hwnd) {
+            search.found.insert(0, hwnd);
+        }
+        let mut first_err = None;
+        for w in search.found {
+            if let Err(e) = post_close(w) {
+                first_err.get_or_insert(e);
+            }
+        }
+        first_err.map_or(Ok(()), Err)
+    }
+
+    /// Target of a `.lnk` shortcut (IShellLink), or `None` when it has no file target
+    /// (Store apps, special folders).
+    pub fn resolve_shortcut(path: &str) -> Option<String> {
+        use windows::Win32::System::Com::{
+            CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx,
+            CoUninitialize, IPersistFile, STGM_READ,
+        };
+        use windows::Win32::UI::Shell::{IShellLinkW, ShellLink};
+        use windows::core::{HSTRING, Interface};
+        // SAFETY: MTA initialisation of the calling thread, balanced below when it succeeded.
+        let init = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
+        let resolved = (|| {
+            let link: IShellLinkW =
+                unsafe { CoCreateInstance(&ShellLink, None, CLSCTX_INPROC_SERVER) }.ok()?;
+            let file: IPersistFile = link.cast().ok()?;
+            unsafe { file.Load(&HSTRING::from(path), STGM_READ) }.ok()?;
+            let mut buf = vec![0u16; 32768];
+            unsafe { link.GetPath(&mut buf, ptr::null_mut(), 0) }.ok()?;
+            Some(from_wide_nul(&buf)).filter(|p| !p.is_empty())
+        })();
+        if init.is_ok() {
+            unsafe { CoUninitialize() };
+        }
+        resolved
+    }
+
+    fn exe_path_for_pid(pid: u32) -> Option<String> {
+        unsafe {
+            let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+            if handle.is_null() {
+                return None;
+            }
+            let mut buf = vec![0u16; 32768];
+            let mut size = buf.len() as u32;
+            let ok = QueryFullProcessImageNameW(handle, 0, buf.as_mut_ptr(), &mut size);
+            CloseHandle(handle);
+            (ok != 0 && size != 0).then(|| String::from_utf16_lossy(&buf[..size as usize]))
+        }
+    }
+
+    /// Application windows (v0.3.1 `WinWindows.find`) whose process runs `exe`, topmost first.
+    fn app_windows_of(exe: &str) -> Vec<(HWND, u32)> {
+        struct Search {
+            exe: String,
+            pids: BTreeMap<u32, bool>,
+            found: Vec<(HWND, u32)>,
+        }
+        unsafe extern "system" fn each(hwnd: HWND, lparam: LPARAM) -> BOOL {
+            let search = unsafe { &mut *(lparam as *mut Search) };
+            if !is_app_window(hwnd) {
+                return 1;
+            }
+            let mut pid: u32 = 0;
+            unsafe { GetWindowThreadProcessId(hwnd, &mut pid) };
+            if pid == 0 {
+                return 1;
+            }
+            let exe = &search.exe;
+            let matches = *search.pids.entry(pid).or_insert_with(|| {
+                exe_path_for_pid(pid).is_some_and(|p| p.to_lowercase() == *exe)
+            });
+            if matches {
+                search.found.push((hwnd, pid));
+            }
+            1
+        }
+        let mut search = Search {
+            exe: exe.to_lowercase(),
+            pids: BTreeMap::new(),
+            found: Vec::new(),
+        };
+        unsafe { EnumWindows(Some(each), (&mut search as *mut Search) as LPARAM) };
+        search.found
+    }
+
+    /// v0.3.1 `WinWindows._activate`: a plain request first, then a short input-queue attachment
+    /// to the foreground thread (skipped while a modifier is held, which may be a voice key).
+    fn activate(hwnd: HWND) {
+        unsafe {
+            if SetForegroundWindow(hwnd) != 0 || GetForegroundWindow() == hwnd {
+                return;
+            }
+            if [VK_SHIFT, VK_CONTROL, VK_MENU, VK_LWIN, VK_RWIN]
+                .iter()
+                .any(|&k| GetAsyncKeyState(k as i32) as u16 & 0x8000 != 0)
+            {
+                return;
+            }
+            let fg = GetForegroundWindow();
+            let current = GetCurrentThreadId();
+            let thread = if fg.is_null() {
+                0
+            } else {
+                GetWindowThreadProcessId(fg, ptr::null_mut())
+            };
+            if thread == 0 || thread == current || AttachThreadInput(current, thread, 1) == 0 {
+                return;
+            }
+            SetForegroundWindow(hwnd);
+            AttachThreadInput(current, thread, 0);
+        }
+    }
+
+    /// 打开 / 收起 App (v0.3.1 `WindowController.toggle`): not running → launch the target
+    /// (shortcuts keep their arguments); in the foreground → minimize its windows; otherwise
+    /// restore and bring up its topmost window. Shortcuts are matched by the program they point at.
+    pub fn toggle_app(target: &str) -> Result<(), String> {
+        let exe = if target.to_ascii_lowercase().ends_with(".lnk") {
+            resolve_shortcut(target)
+        } else {
+            Some(target.to_string())
+        };
+        let windows = exe.as_deref().map(app_windows_of).unwrap_or_default();
+        let Some(&(top, _)) = windows.first() else {
+            return shell_open(target);
+        };
+        let fg = unsafe { GetForegroundWindow() };
+        let mut fg_pid: u32 = 0;
+        if !fg.is_null() {
+            unsafe { GetWindowThreadProcessId(fg, &mut fg_pid) };
+        }
+        if fg_pid != 0 && windows.iter().any(|&(_, pid)| pid == fg_pid) {
+            for &(hwnd, _) in &windows {
+                if unsafe { IsIconic(hwnd) } == 0 {
+                    unsafe { ShowWindowAsync(hwnd, SW_MINIMIZE) };
+                }
+            }
+            return Ok(());
+        }
+        if unsafe { IsIconic(top) } != 0 {
+            unsafe { ShowWindowAsync(top, SW_RESTORE) };
+        }
+        activate(top);
+        Ok(())
+    }
+
+    /// 收起当前窗口 (v0.3.1 `minimize_current`): never this app's own window or the desktop.
+    pub fn minimize_foreground() -> Result<(), String> {
+        let (hwnd, _) = closable_foreground("收起")?;
+        unsafe { ShowWindow(hwnd, SW_MINIMIZE) };
+        Ok(())
+    }
+
+    pub fn lock_workstation() -> Result<(), String> {
+        let ok = unsafe { LockWorkStation() };
+        if ok == 0 {
+            return Err("锁屏失败".to_string());
+        }
+        Ok(())
+    }
+
+    pub fn shell_open(target: &str) -> Result<(), String> {
+        let w_open = to_wide("open");
+        let w_target = to_wide(target);
+        let rc = unsafe {
+            ShellExecuteW(
+                ptr::null_mut(),
+                w_open.as_ptr(),
+                w_target.as_ptr(),
+                ptr::null(),
+                ptr::null(),
+                SW_SHOWNORMAL,
+            )
+        };
+        if (rc as isize) <= 32 {
+            return Err(format!("无法打开目标：{target}"));
+        }
+        Ok(())
+    }
+
+    pub fn run_elevated_helper(
+        exe: &std::path::Path,
+        args: &str,
+        timeout_ms: u32,
+        action_label: &str,
+    ) -> Result<(), String> {
+        run_elevated_helper_with_stage(exe, args, timeout_ms, action_label, None, |_| {})
+    }
+
+    pub fn run_elevated_helper_with_stage<F>(
+        exe: &std::path::Path,
+        args: &str,
+        timeout_ms: u32,
+        action_label: &str,
+        stage_file: Option<&std::path::Path>,
+        mut on_confirm_stage: F,
+    ) -> Result<(), String>
+    where
+        F: FnMut(Option<u64>),
+    {
+        const WAIT_OBJECT_0: u32 = 0x0000_0000;
+        const WAIT_TIMEOUT: u32 = 0x0000_0102;
+        if !exe.exists() {
+            return Err("未找到驱动管理助手，请重新运行官方安装程序修复安装。".to_string());
+        }
+        let w_verb = to_wide("runas");
+        let w_file = to_wide(&exe.to_string_lossy());
+        let w_params = to_wide(args);
+        let mut sei: SHELLEXECUTEINFOW = unsafe { std::mem::zeroed() };
+        sei.cbSize = std::mem::size_of::<SHELLEXECUTEINFOW>() as u32;
+        sei.fMask = SEE_MASK_NOCLOSEPROCESS;
+        sei.lpVerb = w_verb.as_ptr();
+        sei.lpFile = w_file.as_ptr();
+        sei.lpParameters = w_params.as_ptr();
+        sei.nShow = SW_HIDE;
+
+        let ok = unsafe { ShellExecuteExW(&mut sei) };
+        if ok == 0 {
+            let err = unsafe { GetLastError() };
+            if err == ERROR_CANCELLED {
+                return Err(format!("已取消管理员授权，未执行{action_label}。"));
+            }
+            return Err(format!("无法拉起管理员授权（错误码 {err}）。"));
+        }
+
+        if !sei.hProcess.is_null() {
+            let deadline =
+                std::time::Instant::now() + std::time::Duration::from_millis(u64::from(timeout_ms));
+            let mut stage_notified = false;
+            unsafe {
+                loop {
+                    let wait_rc = WaitForSingleObject(sei.hProcess, 150);
+                    if wait_rc == WAIT_OBJECT_0 {
+                        break;
+                    }
+                    if wait_rc == WAIT_TIMEOUT {
+                        if !stage_notified {
+                            if let Some(sf) = stage_file {
+                                if let Ok(text) = std::fs::read_to_string(sf) {
+                                    if let Some(rest) = text.trim().strip_prefix("awaiting_confirm:")
+                                    {
+                                        let secs = rest.trim().parse::<u64>().unwrap_or(20);
+                                        on_confirm_stage(Some(secs));
+                                        stage_notified = true;
+                                    }
+                                }
+                            }
+                        }
+                        if std::time::Instant::now() >= deadline {
+                            CloseHandle(sei.hProcess);
+                            if stage_notified {
+                                on_confirm_stage(None);
+                            }
+                            return Err(format!("{action_label}超时，请确认系统弹窗后再试。"));
+                        }
+                        continue;
+                    }
+                    break;
+                }
+                if stage_notified {
+                    on_confirm_stage(None);
+                }
+                let mut exit_code: u32 = 1;
+                let got = GetExitCodeProcess(sei.hProcess, &mut exit_code);
+                CloseHandle(sei.hProcess);
+                if got != 0 && exit_code != 0 {
+                    return Err(format!("{action_label}未完成（退出码 {exit_code}）。"));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    const RUN_SUBKEY: &str = "Software\\Microsoft\\Windows\\CurrentVersion\\Run";
+    const RUN_VALUE: &str = "10RemoteHub";
+
+    pub fn autostart_enabled() -> bool {
+        let subkey = to_wide(RUN_SUBKEY);
+        let val = to_wide(RUN_VALUE);
+        unsafe {
+            let mut hkey: HKEY = ptr::null_mut();
+            if RegOpenKeyExW(HKEY_CURRENT_USER, subkey.as_ptr(), 0, KEY_READ, &mut hkey) != 0 {
+                return false;
+            }
+            let mut typ = 0u32;
+            let mut sz = 0u32;
+            let exists = RegQueryValueExW(
+                hkey,
+                val.as_ptr(),
+                ptr::null(),
+                &mut typ,
+                ptr::null_mut(),
+                &mut sz,
+            ) == 0;
+            RegCloseKey(hkey);
+            exists
+        }
+    }
+
+    pub fn set_autostart(enabled: bool) -> Result<(), String> {
+        let subkey = to_wide(RUN_SUBKEY);
+        let val = to_wide(RUN_VALUE);
+        unsafe {
+            let mut hkey: HKEY = ptr::null_mut();
+            let rc = RegCreateKeyW(HKEY_CURRENT_USER, subkey.as_ptr(), &mut hkey);
+            if rc != 0 {
+                return Err(format!("无法写入开机自启注册表项 (err={rc})"));
+            }
+            let res = if enabled {
+                let exe = std::env::current_exe()
+                    .map(|p| format!("\"{}\"", p.to_string_lossy()))
+                    .unwrap_or_else(|_| "\"10RemoteHub.exe\"".to_string());
+                let w_exe = to_wide(&exe);
+                RegSetValueExW(
+                    hkey,
+                    val.as_ptr(),
+                    0,
+                    REG_SZ,
+                    w_exe.as_ptr().cast(),
+                    (w_exe.len() * 2) as u32,
+                )
+            } else {
+                let del = RegDeleteValueW(hkey, val.as_ptr());
+                if del == 2 { 0 } else { del }
+            };
+            RegCloseKey(hkey);
+            if res != 0 {
+                return Err(format!("更新开机自启失败 (err={res})"));
+            }
+            Ok(())
+        }
+    }
+
+    const CR_BUFFER_SMALL: u32 = 0x0000_001A;
+    const ERROR_FILE_NOT_FOUND_U32: u32 = 2;
+    const ERROR_PATH_NOT_FOUND_U32: u32 = 3;
+
+    pub fn list_usb_instances_with_flags_checked(
+        filter_upper: &str,
+        flags: u32,
+    ) -> Result<Vec<String>, u32> {
+        let enum_name = to_wide("USB");
+        unsafe {
+            for _ in 0..4 {
+                let mut len = 0u32;
+                let cr_sz = CM_Get_Device_ID_List_SizeW(&mut len, enum_name.as_ptr(), flags);
+                if cr_sz != CR_SUCCESS {
+                    return Err(cr_sz);
+                }
+                if len == 0 {
+                    return Ok(Vec::new());
+                }
+                if len > 524_288 {
+                    return Err(0xFFFF_FFFF);
+                }
+                let mut buf = vec![0u16; len as usize];
+                let cr_list = CM_Get_Device_ID_ListW(enum_name.as_ptr(), buf.as_mut_ptr(), len, flags);
+                if cr_list == CR_BUFFER_SMALL {
+                    // Device tree grew between Size and List calls; retry cleanly!
+                    continue;
+                }
+                if cr_list != CR_SUCCESS {
+                    return Err(cr_list);
+                }
+                let mut out = Vec::new();
+                for slice in buf.split(|&c| c == 0) {
+                    if slice.is_empty() {
+                        continue;
+                    }
+                    let inst = String::from_utf16_lossy(slice);
+                    if filter_upper.is_empty() || inst.to_ascii_uppercase().contains(filter_upper) {
+                        out.push(inst);
+                    }
+                }
+                return Ok(out);
+            }
+            Err(CR_BUFFER_SMALL)
+        }
+    }
+
+    fn list_usb_instances_with_flags(filter_upper: &str, flags: u32) -> Vec<String> {
+        list_usb_instances_with_flags_checked(filter_upper, flags).unwrap_or_default()
+    }
+
+    // Win32 cfgmgr32.h: CM_GETIDLIST_FILTER_ENUMERATOR = 0x00000001, CM_GETIDLIST_FILTER_PRESENT = 0x00000100.
+    const CM_GETIDLIST_FILTER_ENUMERATOR: u32 = 0x0000_0001;
+    // Win32 cfgmgr32.h: CR_NO_SUCH_DEVNODE = 0x0000000D (13).
+    const CR_NO_SUCH_DEVNODE: u32 = 0x0000_000D;
+
+    /// List present USB device instance IDs matching `filter_upper`.
+    pub fn list_present_usb_instances(filter_upper: &str) -> Vec<String> {
+        list_usb_instances_with_flags(
+            filter_upper,
+            CM_GETIDLIST_FILTER_ENUMERATOR | CM_GETIDLIST_FILTER_PRESENT,
+        )
+    }
+
+    /// Driver of one present USB device as Windows runs it right now: its service (`WinUSB`,
+    /// `BTHUSB`, …; empty when none is bound) and its Device Manager problem code (0 = running).
+    /// `None` when the device is not present.
+    pub fn usb_device_driver_state(instance_id: &str) -> Option<(String, u32)> {
+        let service = read_device_service_name(instance_id).unwrap_or_default();
+        unsafe {
+            let w = to_wide(instance_id);
+            let mut devinst: u32 = 0;
+            if CM_Locate_DevNodeW(&mut devinst, w.as_ptr(), CM_LOCATE_DEVNODE_NORMAL) != CR_SUCCESS {
+                return None;
+            }
+            let (mut status, mut problem) = (0u32, 0u32);
+            if CM_Get_DevNode_Status(&mut status, &mut problem, devinst, 0) != CR_SUCCESS {
+                return Some((service, 0));
+            }
+            Some((service, problem))
+        }
+    }
+
+    /// `0416:0602` receiver as Windows sees it right now: `(plugged in, taken over)`. Taken over
+    /// means its voice and key interfaces (`MI_03`, `MI_04`) are running on WinUSB. This is the
+    /// receiver's own state, independent of which remote is active in the app.
+    pub fn usb_receiver_0416_state() -> (bool, bool) {
+        const DN_STARTED: u32 = 0x0000_0008;
+        let present = list_present_usb_instances("VID_0416&PID_0602");
+        let on_winusb = |mi: &str| {
+            present.iter().any(|id| {
+                id.to_ascii_uppercase().contains(mi)
+                    && read_device_service_name(id).is_some_and(|s| s.eq_ignore_ascii_case("WinUSB"))
+                    && unsafe {
+                        let w = to_wide(id);
+                        let mut devinst: u32 = 0;
+                        let (mut status, mut problem) = (0u32, 0u32);
+                        CM_Locate_DevNodeW(&mut devinst, w.as_ptr(), CM_LOCATE_DEVNODE_NORMAL)
+                            == CR_SUCCESS
+                            && CM_Get_DevNode_Status(&mut status, &mut problem, devinst, 0) == CR_SUCCESS
+                            && status & DN_STARTED != 0
+                            && problem == 0
+                    }
+            })
+        };
+        (!present.is_empty(), on_winusb("&MI_03") && on_winusb("&MI_04"))
+    }
+
+    /// Fallible present USB instance enumeration so ConfigMgr errors are never mistaken for empty device lists.
+    pub fn list_present_usb_instances_checked(filter_upper: &str) -> Result<Vec<String>, u32> {
+        list_usb_instances_with_flags_checked(
+            filter_upper,
+            CM_GETIDLIST_FILTER_ENUMERATOR | CM_GETIDLIST_FILTER_PRESENT,
+        )
+    }
+
+    /// List ALL USB device instance IDs (present AND unplugged/phantom) fallibly so uninstallation
+    /// can clean `10RemoteHubManaged=1` bindings even if the receiver is unplugged at uninstall time.
+    fn list_all_usb_instances_checked(filter_upper: &str) -> Result<Vec<String>, u32> {
+        list_usb_instances_with_flags_checked(filter_upper, CM_GETIDLIST_FILTER_ENUMERATOR)
+    }
+
+    fn parse_guid(guid: &str) -> Option<windows_sys::core::GUID> {
+        let clean = guid.trim().trim_start_matches('{').trim_end_matches('}');
+        let parts: Vec<&str> = clean.split('-').collect();
+        if parts.len() != 5 {
+            return None;
+        }
+        let d1 = u32::from_str_radix(parts[0], 16).ok()?;
+        let d2 = u16::from_str_radix(parts[1], 16).ok()?;
+        let d3 = u16::from_str_radix(parts[2], 16).ok()?;
+        let d4_hi = u16::from_str_radix(parts[3], 16).ok()?.to_be_bytes();
+        let d4_lo = u64::from_str_radix(parts[4], 16).ok()?.to_be_bytes();
+        Some(windows_sys::core::GUID {
+            data1: d1,
+            data2: d2,
+            data3: d3,
+            data4: [
+                d4_hi[0], d4_hi[1], d4_lo[2], d4_lo[3], d4_lo[4], d4_lo[5], d4_lo[6], d4_lo[7],
+            ],
+        })
+    }
+
+    /// Distinguish `Ok(true)` (present), `Ok(false)` (confirmed `CR_NO_SUCH_DEVNODE`), and
+    /// `Err(cr)` (ConfigMgr query failure — NEVER mistaken for "node removed").
+    fn locate_devnode_present_checked(instance_id: &str) -> Result<bool, u32> {
+        let w_inst = to_wide(instance_id);
+        unsafe {
+            let mut devinst: u32 = 0;
+            let cr = CM_Locate_DevNodeW(&mut devinst, w_inst.as_ptr(), CM_LOCATE_DEVNODE_NORMAL);
+            if cr == CR_SUCCESS {
+                Ok(true)
+            } else if cr == CR_NO_SUCH_DEVNODE {
+                Ok(false)
+            } else {
+                Err(cr)
+            }
+        }
+    }
+
+    fn is_devnode_present(instance_id: &str) -> bool {
+        matches!(locate_devnode_present_checked(instance_id), Ok(true))
+    }
+
+    fn read_device_service_name(instance_id: &str) -> Option<String> {
+        let subkey = to_wide(&format!("SYSTEM\\CurrentControlSet\\Enum\\{instance_id}"));
+        let val_name = to_wide("Service");
+        unsafe {
+            let mut hkey: HKEY = ptr::null_mut();
+            if RegOpenKeyExW(HKEY_LOCAL_MACHINE, subkey.as_ptr(), 0, KEY_READ, &mut hkey) != 0 {
+                return None;
+            }
+            let mut typ = 0u32;
+            let mut bytes = 0u32;
+            let rc = RegQueryValueExW(
+                hkey,
+                val_name.as_ptr(),
+                ptr::null(),
+                &mut typ,
+                ptr::null_mut(),
+                &mut bytes,
+            );
+            if rc != 0 || typ != REG_SZ || bytes == 0 || bytes > 4096 {
+                RegCloseKey(hkey);
+                return None;
+            }
+            let mut buf = vec![0u16; (bytes as usize).div_ceil(2)];
+            let rc2 = RegQueryValueExW(
+                hkey,
+                val_name.as_ptr(),
+                ptr::null(),
+                &mut typ,
+                buf.as_mut_ptr().cast(),
+                &mut bytes,
+            );
+            RegCloseKey(hkey);
+            if rc2 != 0 {
+                return None;
+            }
+            let svc = from_wide_nul(&buf).trim().to_string();
+            if svc.is_empty() { None } else { Some(svc) }
+        }
+    }
+
+    /// Inspects Windows `Enum\{instance_id}\CompatibleIDs` (`REG_MULTI_SZ`) to verify the USB
+    /// device/interface actually exposes USB Bluetooth HCI class (`E0/01/01`) rather than a Wi-Fi
+    /// or HID device that merely shares a vendor ID (R5-12).
+    pub fn is_usb_bt_hci_instance(instance_id: &str) -> bool {
+        let subkey = to_wide(&format!("SYSTEM\\CurrentControlSet\\Enum\\{instance_id}"));
+        let val_name = to_wide("CompatibleIDs");
+        unsafe {
+            let mut hkey: HKEY = ptr::null_mut();
+            if RegOpenKeyExW(HKEY_LOCAL_MACHINE, subkey.as_ptr(), 0, KEY_READ, &mut hkey) != 0 {
+                return false;
+            }
+            let mut typ = 0u32;
+            let mut bytes = 0u32;
+            let rc = RegQueryValueExW(
+                hkey,
+                val_name.as_ptr(),
+                ptr::null(),
+                &mut typ,
+                ptr::null_mut(),
+                &mut bytes,
+            );
+            if rc != 0 || (typ != REG_MULTI_SZ && typ != REG_SZ) || bytes == 0 || bytes > 16_384 {
+                RegCloseKey(hkey);
+                return false;
+            }
+            let mut buf = vec![0u16; (bytes as usize).div_ceil(2)];
+            let rc2 = RegQueryValueExW(
+                hkey,
+                val_name.as_ptr(),
+                ptr::null(),
+                &mut typ,
+                buf.as_mut_ptr().cast(),
+                &mut bytes,
+            );
+            RegCloseKey(hkey);
+            if rc2 != 0 {
+                return false;
+            }
+            let ids: Vec<String> = buf
+                .split(|&c| c == 0)
+                .filter(|s| !s.is_empty())
+                .map(String::from_utf16_lossy)
+                .collect();
+            super::has_bt_hci_compatible_id(&ids)
+        }
+    }
+
+    /// Real Windows SetupAPI + cfgmgr32 + Registry implementation of `WinUsbBackend`.
+    pub struct LiveWindowsDriverBackend;
+
+    impl LiveWindowsDriverBackend {
+        fn dev_params_key(instance_id: &str) -> String {
+            format!("SYSTEM\\CurrentControlSet\\Enum\\{instance_id}\\Device Parameters")
+        }
+
+        /// WinUSB interface published under this interface's own GUID, or the shared GUID older
+        /// alphas wrote.
+        fn winusb_interface_active(&self, instance_id: &str) -> bool {
+            self.is_guid_interface_active(instance_id, &interface_guid_for(instance_id))
+                || self.is_guid_interface_active(instance_id, LEGACY_SHARED_INTERFACE_GUID)
+        }
+
+        fn clear_interface_guid(instance_id: &str) {
+            let subkey = to_wide(&Self::dev_params_key(instance_id));
+            let guid_val = to_wide("DeviceInterfaceGUIDs");
+            unsafe {
+                let mut hkey: HKEY = ptr::null_mut();
+                if RegCreateKeyW(HKEY_LOCAL_MACHINE, subkey.as_ptr(), &mut hkey) == 0 {
+                    let _ = RegDeleteValueW(hkey, guid_val.as_ptr());
+                    RegCloseKey(hkey);
+                }
+            }
+        }
+
+        /// Install the best-ranked stock driver on a present interface (what Device Manager's
+        /// automatic driver update does), keeping the devnode. Removing the devnode instead
+        /// drops a composite child until the device is physically replugged.
+        fn install_best_stock_driver(instance_id: &str) -> Result<String, WinUsbError> {
+            let w_inst = to_wide(instance_id);
+            unsafe {
+                let set = SetupDiCreateDeviceInfoList(ptr::null(), ptr::null_mut());
+                if set == 0 || set == INVALID_HANDLE_VALUE as isize {
+                    return Err(WinUsbError::RestoreFailed(format!(
+                        "SetupDiCreateDeviceInfoList failed ({})",
+                        GetLastError()
+                    )));
+                }
+                let fail = |set, what: &str| {
+                    let err = GetLastError();
+                    SetupDiDestroyDeviceInfoList(set);
+                    Err(WinUsbError::RestoreFailed(format!("{what} failed ({err})")))
+                };
+                let mut dev_data: SP_DEVINFO_DATA = std::mem::zeroed();
+                dev_data.cbSize = std::mem::size_of::<SP_DEVINFO_DATA>() as u32;
+                if SetupDiOpenDeviceInfoW(set, w_inst.as_ptr(), ptr::null_mut(), 0, &mut dev_data) == 0
+                {
+                    return fail(set, "SetupDiOpenDeviceInfoW");
+                }
+                if SetupDiBuildDriverInfoList(set, &mut dev_data, SPDIT_COMPATDRIVER) == 0 {
+                    return fail(set, "SetupDiBuildDriverInfoList(compat)");
+                }
+                if SetupDiSelectBestCompatDrv(set, &mut dev_data) == 0 {
+                    return fail(set, "SetupDiSelectBestCompatDrv");
+                }
+                let mut drv: SP_DRVINFO_DATA_V2_W = std::mem::zeroed();
+                drv.cbSize = std::mem::size_of::<SP_DRVINFO_DATA_V2_W>() as u32;
+                if SetupDiGetSelectedDriverW(set, &mut dev_data, &mut drv) == 0 {
+                    return fail(set, "SetupDiGetSelectedDriverW");
+                }
+                let desc = from_wide_nul(&drv.Description);
+                if desc.to_ascii_lowercase().contains("winusb") {
+                    SetupDiDestroyDeviceInfoList(set);
+                    return Err(WinUsbError::RestoreFailed(format!(
+                        "best compatible driver is still WinUSB ({desc})"
+                    )));
+                }
+                let mut need_reboot: i32 = 0;
+                let ok = DiInstallDevice(ptr::null_mut(), set, &dev_data, &drv, 0, &mut need_reboot);
+                if ok == 0 {
+                    return fail(set, "DiInstallDevice(stock driver)");
+                }
+                SetupDiDestroyDeviceInfoList(set);
+                Ok(desc)
+            }
+        }
+
+        /// Wait for the interface to run on a non-WinUSB service again.
+        fn verify_stock_driver(&self, instance_id: &str) -> Result<(), WinUsbError> {
+            let mut last_service: Option<String> = None;
+            for _ in 0..20 {
+                std::thread::sleep(std::time::Duration::from_millis(450));
+                let present = is_devnode_present(instance_id);
+                last_service = read_device_service_name(instance_id);
+                if !self.winusb_interface_active(instance_id)
+                    && present
+                    && last_service
+                        .as_deref()
+                        .is_some_and(|s| !s.is_empty() && !s.eq_ignore_ascii_case("WinUSB"))
+                {
+                    return Ok(());
+                }
+            }
+            if self.winusb_interface_active(instance_id) {
+                return Err(WinUsbError::RestoreFailed(
+                    "设备仍处于 WinUSB 驱动状态，请拔插接收器后再试".to_string(),
+                ));
+            }
+            let svc_desc = last_service.unwrap_or_else(|| "未绑定".to_string());
+            Err(WinUsbError::RestoreFailed(format!(
+                "已移除 WinUSB，但系统默认驱动尚未重新上线（当前服务：{svc_desc}），请拔插接收器后再点「重新检测」"
+            )))
+        }
+
+        /// `Ok(None)` when the stock driver could not even be selected (caller falls back);
+        /// otherwise the verification result. Once the stock driver is configured, a failed
+        /// restart (e.g. an app still holds the WinUSB handle) is fixed by a replug, so the
+        /// devnode is left alone.
+        fn restore_in_place(&mut self, instance_id: &str) -> Option<Result<(), WinUsbError>> {
+            Self::clear_interface_guid(instance_id);
+            if let Err(err) = Self::install_best_stock_driver(instance_id) {
+                eprintln!("[10RemoteHub] in-place restore of {instance_id} failed: {err}; removing devnode");
+                return None;
+            }
+            // DiInstallDevice only takes effect after the interface restarts.
+            let _ = self.restart_devnode(instance_id);
+            Some(self.verify_stock_driver(instance_id))
+        }
+    }
+
+    impl WinUsbBackend for LiveWindowsDriverBackend {
+        fn write_interface_guid(&mut self, instance_id: &str, guid: &str) -> Result<(), WinUsbError> {
+            let subkey = to_wide(&Self::dev_params_key(instance_id));
+            let name = to_wide("DeviceInterfaceGUIDs");
+            // REG_MULTI_SZ requires double NUL terminator
+            let mut val: Vec<u16> = OsStr::new(guid).encode_wide().collect();
+            val.push(0);
+            val.push(0);
+            unsafe {
+                let mut hkey: HKEY = ptr::null_mut();
+                let rc = RegCreateKeyW(HKEY_LOCAL_MACHINE, subkey.as_ptr(), &mut hkey);
+                if rc != 0 {
+                    return Err(WinUsbError::InstallFailed {
+                        code: rc,
+                        detail: "无法写入 DeviceInterfaceGUIDs（需要管理员权限）".to_string(),
+                    });
+                }
+                let rc2 = RegSetValueExW(
+                    hkey,
+                    name.as_ptr(),
+                    0,
+                    REG_MULTI_SZ,
+                    val.as_ptr().cast(),
+                    (val.len() * 2) as u32,
+                );
+                RegCloseKey(hkey);
+                if rc2 != 0 {
+                    return Err(WinUsbError::InstallFailed {
+                        code: rc2,
+                        detail: "写入 DeviceInterfaceGUIDs 失败".to_string(),
+                    });
+                }
+            }
+            Ok(())
+        }
+
+        fn mark_managed(&mut self, instance_id: &str, managed: bool) -> Result<(), WinUsbError> {
+            let subkey = to_wide(&Self::dev_params_key(instance_id));
+            let name = to_wide(MANAGED_REGISTRY_TAG);
+            unsafe {
+                let mut hkey: HKEY = ptr::null_mut();
+                let rc = RegCreateKeyW(HKEY_LOCAL_MACHINE, subkey.as_ptr(), &mut hkey);
+                if rc != 0 {
+                    return Err(WinUsbError::InstallFailed {
+                        code: rc,
+                        detail: "无法标记 10RemoteHubManaged".to_string(),
+                    });
+                }
+                let res = if managed {
+                    let one: u32 = 1;
+                    RegSetValueExW(
+                        hkey,
+                        name.as_ptr(),
+                        0,
+                        REG_DWORD,
+                        (&one as *const u32).cast(),
+                        4,
+                    )
+                } else {
+                    let d = RegDeleteValueW(hkey, name.as_ptr());
+                    if d == 2 { 0 } else { d }
+                };
+                RegCloseKey(hkey);
+                if res != 0 {
+                    return Err(WinUsbError::InstallFailed {
+                        code: res,
+                        detail: "更新 10RemoteHubManaged 标记失败".to_string(),
+                    });
+                }
+            }
+            Ok(())
+        }
+
+        fn install_inbox_winusb(&mut self, instance_id: &str) -> Result<bool, WinUsbError> {
+            // Exact proven 0.3.2 SetupAPI official winusb.inf selection flow:
+            // 1. Create DeviceInfoList -> configure DI_ENUMSINGLEINF + DI_FLAGSEX_ALLOWEXCLUDEDDRVS + winusb.inf
+            // 2. Build SPDIT_CLASSDRIVER list on the set
+            // 3. Open target devnode with DIOD_INHERIT_CLASSDRVS
+            // 4. Enumerate drivers and select `usb\ms_comp_winusb` (or `WINUSB`)
+            // 5. DiInstallDevice with the explicitly selected SP_DRVINFO_DATA_V2_W
+            let w_inst = to_wide(instance_id);
+            let win_dir = std::env::var("SystemRoot").unwrap_or_else(|_| "C:\\Windows".to_string());
+            let inf_path = format!("{win_dir}\\INF\\winusb.inf");
+            let w_inf = to_wide(&inf_path);
+            unsafe {
+                let set = SetupDiCreateDeviceInfoList(ptr::null(), ptr::null_mut());
+                if set == 0 || set == INVALID_HANDLE_VALUE as isize {
+                    return Err(WinUsbError::InstallFailed {
+                        code: GetLastError(),
+                        detail: "SetupDiCreateDeviceInfoList failed".to_string(),
+                    });
+                }
+
+                let mut params: SP_DEVINSTALL_PARAMS_W = std::mem::zeroed();
+                params.cbSize = std::mem::size_of::<SP_DEVINSTALL_PARAMS_W>() as u32;
+                let _ = SetupDiGetDeviceInstallParamsW(set, ptr::null(), &mut params);
+                params.Flags |= DI_ENUMSINGLEINF;
+                params.FlagsEx |= DI_FLAGSEX_ALLOWEXCLUDEDDRVS;
+                let copy_len = w_inf.len().min(params.DriverPath.len());
+                params.DriverPath[..copy_len].copy_from_slice(&w_inf[..copy_len]);
+                if SetupDiSetDeviceInstallParamsW(set, ptr::null(), &params) == 0 {
+                    let err = GetLastError();
+                    SetupDiDestroyDeviceInfoList(set);
+                    return Err(WinUsbError::InstallFailed {
+                        code: err,
+                        detail: "SetupDiSetDeviceInstallParamsW(winusb.inf) failed".to_string(),
+                    });
+                }
+
+                if SetupDiBuildDriverInfoList(set, ptr::null_mut(), SPDIT_CLASSDRIVER) == 0 {
+                    let err = GetLastError();
+                    SetupDiDestroyDeviceInfoList(set);
+                    return Err(WinUsbError::InstallFailed {
+                        code: err,
+                        detail: "SetupDiBuildDriverInfoList(winusb.inf) failed".to_string(),
+                    });
+                }
+
+                let mut dev_data: SP_DEVINFO_DATA = std::mem::zeroed();
+                dev_data.cbSize = std::mem::size_of::<SP_DEVINFO_DATA>() as u32;
+                let opened = SetupDiOpenDeviceInfoW(
+                    set,
+                    w_inst.as_ptr(),
+                    ptr::null_mut(),
+                    DIOD_INHERIT_CLASSDRVS,
+                    &mut dev_data,
+                );
+                if opened == 0 {
+                    let err = GetLastError();
+                    SetupDiDestroyDeviceInfoList(set);
+                    return Err(WinUsbError::DeviceNotFound(format!("{instance_id} (err={err})")));
+                }
+
+                // Pick `usb\ms_comp_winusb` or any entry whose description mentions WinUsb
+                let mut chosen: Option<SP_DRVINFO_DATA_V2_W> = None;
+                let mut fallback: Option<SP_DRVINFO_DATA_V2_W> = None;
+                let mut idx = 0u32;
+                loop {
+                    let mut drv: SP_DRVINFO_DATA_V2_W = std::mem::zeroed();
+                    drv.cbSize = std::mem::size_of::<SP_DRVINFO_DATA_V2_W>() as u32;
+                    if SetupDiEnumDriverInfoW(set, &dev_data, SPDIT_CLASSDRIVER, idx, &mut drv) == 0
+                    {
+                        break;
+                    }
+                    let desc = from_wide_nul(&drv.Description).to_ascii_lowercase();
+                    let mut detail_buf = vec![0u8; 2048];
+                    let detail_ptr = detail_buf.as_mut_ptr() as *mut SP_DRVINFO_DETAIL_DATA_W;
+                    (*detail_ptr).cbSize = std::mem::size_of::<SP_DRVINFO_DETAIL_DATA_W>() as u32;
+                    let mut req_size = 0u32;
+                    let _ = SetupDiGetDriverInfoDetailW(
+                        set,
+                        &dev_data,
+                        &drv,
+                        detail_ptr,
+                        detail_buf.len() as u32,
+                        &mut req_size,
+                    );
+                    let hw_off = std::mem::offset_of!(SP_DRVINFO_DETAIL_DATA_W, HardwareID);
+                    let hw_u16_len = (detail_buf.len().saturating_sub(hw_off)) / 2;
+                    let hw_slice = std::slice::from_raw_parts(
+                        detail_buf.as_ptr().add(hw_off) as *const u16,
+                        hw_u16_len,
+                    );
+                    let hwid = from_wide_nul(hw_slice).to_ascii_lowercase();
+                    if hwid.contains("ms_comp_winusb") {
+                        chosen = Some(drv);
+                        break;
+                    }
+                    if fallback.is_none() && (desc.contains("winusb") || hwid.contains("winusb")) {
+                        fallback = Some(drv);
+                    }
+                    idx += 1;
+                }
+
+                let Some(mut selected) = chosen.or(fallback) else {
+                    SetupDiDestroyDeviceInfoList(set);
+                    return Err(WinUsbError::InstallFailed {
+                        code: 2,
+                        detail: format!("未在 {inf_path} 中找到官方 WinUSB 驱动项"),
+                    });
+                };
+
+                if SetupDiSetSelectedDriverW(set, &mut dev_data, &mut selected) == 0 {
+                    let err = GetLastError();
+                    SetupDiDestroyDeviceInfoList(set);
+                    return Err(WinUsbError::InstallFailed {
+                        code: err,
+                        detail: "SetupDiSetSelectedDriverW(winusb) failed".to_string(),
+                    });
+                }
+
+                let mut need_reboot: i32 = 0;
+                let ok = DiInstallDevice(
+                    ptr::null_mut(),
+                    set,
+                    &dev_data,
+                    &selected,
+                    0,
+                    &mut need_reboot,
+                );
+                let err = GetLastError();
+                SetupDiDestroyDeviceInfoList(set);
+                if ok == 0 {
+                    return Err(WinUsbError::InstallFailed {
+                        code: err,
+                        detail: format!("DiInstallDevice(winusb.inf) failed for {instance_id}"),
+                    });
+                }
+                Ok(need_reboot != 0)
+            }
+        }
+
+        fn is_guid_interface_active(&self, instance_id: &str, guid: &str) -> bool {
+            let Some(g) = parse_guid(guid) else {
+                return false;
+            };
+            let w_inst = to_wide(instance_id);
+            let mut len: u32 = 0;
+            let cr = unsafe {
+                CM_Get_Device_Interface_List_SizeW(
+                    &mut len,
+                    &g,
+                    w_inst.as_ptr(),
+                    CM_GET_DEVICE_INTERFACE_LIST_PRESENT,
+                )
+            };
+            cr == CR_SUCCESS && len > 2
+        }
+
+        fn restart_devnode(&mut self, instance_id: &str) -> Result<(), WinUsbError> {
+            let w_inst = to_wide(instance_id);
+            unsafe {
+                let mut devinst: u32 = 0;
+                if CM_Locate_DevNodeW(&mut devinst, w_inst.as_ptr(), CM_LOCATE_DEVNODE_NORMAL)
+                    != CR_SUCCESS
+                {
+                    return Err(WinUsbError::DeviceNotFound(instance_id.to_string()));
+                }
+                let _ = CM_Disable_DevNode(devinst, 0);
+                std::thread::sleep(std::time::Duration::from_millis(250));
+                let _ = CM_Enable_DevNode(devinst, 0);
+                std::thread::sleep(std::time::Duration::from_millis(350));
+            }
+            Ok(())
+        }
+
+        fn parent_instance_id(&self, instance_id: &str) -> Option<String> {
+            let w_inst = to_wide(instance_id);
+            unsafe {
+                let mut devinst: u32 = 0;
+                if CM_Locate_DevNodeW(&mut devinst, w_inst.as_ptr(), CM_LOCATE_DEVNODE_NORMAL)
+                    != CR_SUCCESS
+                {
+                    return None;
+                }
+                let mut parent: u32 = 0;
+                if CM_Get_Parent(&mut parent, devinst, 0) != CR_SUCCESS {
+                    return None;
+                }
+                let mut buf = vec![0u16; 260];
+                if CM_Get_Device_IDW(parent, buf.as_mut_ptr(), buf.len() as u32, 0) != CR_SUCCESS {
+                    return None;
+                }
+                Some(from_wide_nul(&buf))
+            }
+        }
+
+        fn verify_usb_open(&self, instance_id: &str) -> bool {
+            // Actually open the live WinUSB device interface path via CreateFileW so `verified_open`
+            // proves real handle openability, not just registry/GUID presence.
+            let Some(g) = parse_guid(&interface_guid_for(instance_id)) else {
+                return false;
+            };
+            let w_inst = to_wide(instance_id);
+            unsafe {
+                let mut len: u32 = 0;
+                if CM_Get_Device_Interface_List_SizeW(
+                    &mut len,
+                    &g,
+                    w_inst.as_ptr(),
+                    CM_GET_DEVICE_INTERFACE_LIST_PRESENT,
+                ) != CR_SUCCESS
+                    || len <= 2
+                    || len > 65_536
+                {
+                    return false;
+                }
+                let mut buf = vec![0u16; len as usize];
+                if CM_Get_Device_Interface_ListW(
+                    &g,
+                    w_inst.as_ptr(),
+                    buf.as_mut_ptr(),
+                    len,
+                    CM_GET_DEVICE_INTERFACE_LIST_PRESENT,
+                ) != CR_SUCCESS
+                {
+                    return false;
+                }
+                for slice in buf.split(|&c| c == 0) {
+                    if slice.is_empty() {
+                        continue;
+                    }
+                    let mut path_z = Vec::with_capacity(slice.len() + 1);
+                    path_z.extend_from_slice(slice);
+                    path_z.push(0);
+                    let handle = CreateFileW(
+                        path_z.as_ptr(),
+                        GENERIC_READ | GENERIC_WRITE,
+                        FILE_SHARE_READ | FILE_SHARE_WRITE,
+                        ptr::null(),
+                        OPEN_EXISTING,
+                        FILE_FLAG_OVERLAPPED,
+                        ptr::null_mut(),
+                    );
+                    if !handle.is_null() && handle != INVALID_HANDLE_VALUE {
+                        CloseHandle(handle);
+                        return true;
+                    }
+                }
+            }
+            false
+        }
+
+        fn list_managed_instances_checked(&self) -> Result<Vec<String>, WinUsbError> {
+            let mut managed = Vec::new();
+            let tag = to_wide(MANAGED_REGISTRY_TAG);
+            // Enumerate ALL USB instances (including unplugged/phantom devnodes) fallibly so
+            // ConfigMgr/registry failures are NEVER mistaken for "zero managed devices"!
+            let all_insts =
+                list_usb_instances_with_flags_checked("", CM_GETIDLIST_FILTER_ENUMERATOR).map_err(
+                    |cr| {
+                        WinUsbError::RestoreFailed(format!(
+                            "查询 Windows USB 设备清单失败 (ConfigMgr 0x{cr:08X})"
+                        ))
+                    },
+                )?;
+            for inst in all_insts {
+                let subkey = to_wide(&Self::dev_params_key(&inst));
+                unsafe {
+                    let mut hkey: HKEY = ptr::null_mut();
+                    let open_rc =
+                        RegOpenKeyExW(HKEY_LOCAL_MACHINE, subkey.as_ptr(), 0, KEY_READ, &mut hkey);
+                    if open_rc == ERROR_FILE_NOT_FOUND_U32 || open_rc == ERROR_PATH_NOT_FOUND_U32 {
+                        continue;
+                    }
+                    if open_rc != 0 {
+                        return Err(WinUsbError::RestoreFailed(format!(
+                            "读取设备管理标记失败 ({inst}, RegOpenKeyExW={open_rc})"
+                        )));
+                    }
+                    let mut typ = 0u32;
+                    let mut val: u32 = 0;
+                    let mut sz = 4u32;
+                    let q_rc = RegQueryValueExW(
+                        hkey,
+                        tag.as_ptr(),
+                        ptr::null(),
+                        &mut typ,
+                        (&mut val as *mut u32).cast(),
+                        &mut sz,
+                    );
+                    RegCloseKey(hkey);
+                    if q_rc == 0 && val == 1 {
+                        managed.push(inst);
+                    } else if q_rc != 0
+                        && q_rc != ERROR_FILE_NOT_FOUND_U32
+                        && q_rc != ERROR_PATH_NOT_FOUND_U32
+                    {
+                        return Err(WinUsbError::RestoreFailed(format!(
+                            "查询设备管理标记失败 ({inst}, RegQueryValueExW={q_rc})"
+                        )));
+                    }
+                }
+            }
+            Ok(managed)
+        }
+
+        fn list_managed_instances(&self) -> Vec<String> {
+            self.list_managed_instances_checked().unwrap_or_default()
+        }
+
+        fn restore_inbox_driver(&mut self, instance_id: &str) -> Result<(), WinUsbError> {
+            let was_present_res = locate_devnode_present_checked(instance_id);
+            if matches!(was_present_res, Ok(true)) {
+                if let Some(result) = self.restore_in_place(instance_id) {
+                    return result;
+                }
+            }
+            let out = Command::new("pnputil.exe")
+                .args(["/remove-device", instance_id])
+                .output()
+                .map_err(|e| WinUsbError::RestoreFailed(e.to_string()))?;
+            // Clean stale WinUSB DeviceInterfaceGUIDs from Device Parameters if key still exists
+            Self::clear_interface_guid(instance_id);
+            if matches!(was_present_res, Ok(false)) {
+                // Offline/unplugged managed device: removing phantom devnode + GUID ensures next plug-in
+                // enumerates cleanly with the stock Windows inbox driver.
+                // NEVER treat ConfigMgr query failures as "removed" — only clear ownership when BOTH
+                // pnputil explicitly reports not-found AND ConfigMgr affirmatively proves absence!
+                if !out.status.success() {
+                    let stdout = String::from_utf8_lossy(&out.stdout).trim().to_string();
+                    let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+                    let combined = format!("{stdout} {stderr}").to_ascii_lowercase();
+                    let explicitly_not_found = combined.contains("not found")
+                        || combined.contains("no matching")
+                        || combined.contains("0x80070490")
+                        || combined.contains("找不到")
+                        || combined.contains("不存在")
+                        || combined.contains("cannot find");
+                    let known_list = list_all_usb_instances_checked("").map_err(|cr| {
+                        WinUsbError::RestoreFailed(format!(
+                            "ConfigMgr 枚举设备列表失败 (cr=0x{cr:08X})，保留受管标记以防误清除"
+                        ))
+                    })?;
+                    let still_known = known_list
+                        .iter()
+                        .any(|i| i.eq_ignore_ascii_case(instance_id));
+                    let present_now = locate_devnode_present_checked(instance_id).map_err(|cr| {
+                        WinUsbError::RestoreFailed(format!(
+                            "ConfigMgr 查询设备节点状态失败 (cr=0x{cr:08X})，保留受管标记以防误清除"
+                        ))
+                    })?;
+                    if !explicitly_not_found || still_known || present_now {
+                        let detail = if !stderr.is_empty() {
+                            stderr
+                        } else if !stdout.is_empty() {
+                            stdout
+                        } else {
+                            format!("pnputil 退出码 {:?}", out.status.code())
+                        };
+                        return Err(WinUsbError::RestoreFailed(detail));
+                    }
+                }
+                return Ok(());
+            }
+            if let Err(cr) = was_present_res {
+                if !out.status.success() {
+                    return Err(WinUsbError::RestoreFailed(format!(
+                        "ConfigMgr 定位节点失败 (cr=0x{cr:08X}) 且 pnputil 返回 {:?}",
+                        out.status.code()
+                    )));
+                }
+            }
+            if !out.status.success() {
+                return Err(WinUsbError::RestoreFailed(
+                    String::from_utf8_lossy(&out.stderr).trim().to_string(),
+                ));
+            }
+            // Fallback only: a removed composite child comes back on the next physical replug.
+            let _ = Command::new("pnputil.exe").arg("/scan-devices").output();
+            self.verify_stock_driver(instance_id)
+        }
+    }
+}
+
+/// Pure cross-platform check for USB Bluetooth HCI class (`E0/01/01`) inside Windows CompatibleIDs.
+pub fn has_bt_hci_compatible_id(ids: &[String]) -> bool {
+    ids.iter().any(|raw| {
+        let up = raw.to_ascii_uppercase();
+        up.contains("CLASS_E0&SUBCLASS_01&PROT_01")
+    })
+}
+
+#[cfg(target_os = "windows")]
+pub use native::{
+    LiveWindowsDriverBackend, is_usb_bt_hci_instance, list_present_usb_instances,
+    list_present_usb_instances_checked, run_elevated_helper, usb_device_driver_state,
+    usb_receiver_0416_state,
+};
+
+type SuppressionSink = Arc<dyn Fn(&[String]) + Send + Sync>;
+type TakeoverConfirmSink = Arc<dyn Fn(bool, u64) + Send + Sync>;
+
+pub struct WinPlatformBackend {
+    audio: WinAudioBridge,
+    suppression_sink: Mutex<Option<SuppressionSink>>,
+    confirm_sink: Mutex<Option<TakeoverConfirmSink>>,
+    pending_confirm_file: Mutex<Option<std::path::PathBuf>>,
+    chat_focus: crate::win_chat_focus::WinChatFocus,
+}
+
+impl Default for WinPlatformBackend {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl WinPlatformBackend {
+    /// Keep the virtual mic's restore record in the app's config directory and undo what an
+    /// unfinished take left behind (default microphone, other apps held muted).
+    pub fn set_state_dir(&self, config_dir: &std::path::Path) {
+        self.audio.set_state_dir(config_dir);
+    }
+
+    pub fn new() -> Self {
+        Self {
+            audio: WinAudioBridge::new(),
+            suppression_sink: Mutex::new(None),
+            confirm_sink: Mutex::new(None),
+            pending_confirm_file: Mutex::new(None),
+            chat_focus: crate::win_chat_focus::WinChatFocus::new(),
+        }
+    }
+
+    pub fn attach_suppression_sink<F>(&self, sink: F)
+    where
+        F: Fn(&[String]) + Send + Sync + 'static,
+    {
+        *self.suppression_sink.lock().unwrap() = Some(Arc::new(sink));
+    }
+
+    pub fn attach_takeover_confirm_sink<F>(&self, sink: F)
+    where
+        F: Fn(bool, u64) + Send + Sync + 'static,
+    {
+        *self.confirm_sink.lock().unwrap() = Some(Arc::new(sink));
+    }
+}
+
+impl PlatformBackend for WinPlatformBackend {
+    fn platform_name(&self) -> &'static str {
+        "win32"
+    }
+
+    fn send_keys(&self, keys: &[String], down: bool) -> Result<(), String> {
+        win_send_keys(keys, down)
+    }
+
+    fn tap_keys(&self, keys: &[String]) -> Result<(), String> {
+        win_tap_keys(keys)
+    }
+
+    fn send_media(&self, op: &str) -> Result<(), String> {
+        win_send_media(op)
+    }
+
+    fn scroll(&self, up: bool) -> Result<(), String> {
+        win_scroll(up)
+    }
+
+    fn mouse_button(&self, button: MouseAction, down: bool) -> Result<(), String> {
+        win_mouse_button(button, down)
+    }
+
+    fn mouse_double_click(&self) -> Result<(), String> {
+        win_mouse_double_click()
+    }
+
+    fn type_text(&self, text: &str, enter: bool) -> Result<(), String> {
+        win_type_text(text, enter)
+    }
+
+    fn run_common(&self, target: &str) -> Result<(), String> {
+        if matches!(
+            target,
+            "volume_up" | "volume_down" | "mute" | "play_pause" | "previous_track" | "next_track"
+        ) {
+            return self.send_media(target);
+        }
+        if target == "scroll_up" {
+            return self.scroll(true);
+        }
+        if target == "scroll_down" {
+            return self.scroll(false);
+        }
+        if target == "system_settings" {
+            #[cfg(target_os = "windows")]
+            return native::shell_open("ms-settings:");
+            #[cfg(not(target_os = "windows"))]
+            return Err("仅支持 Windows".to_string());
+        }
+        if target == "lock_screen" {
+            #[cfg(target_os = "windows")]
+            return native::lock_workstation();
+            #[cfg(not(target_os = "windows"))]
+            return Err("仅支持 Windows".to_string());
+        }
+        let chord: &[&str] = match target {
+            "copy" => &["ctrl", "c"],
+            "paste" => &["ctrl", "v"],
+            "cut" => &["ctrl", "x"],
+            "undo" => &["ctrl", "z"],
+            "select_all" => &["ctrl", "a"],
+            "find" => &["ctrl", "f"],
+            "save" => &["ctrl", "s"],
+            "switch_app" => &["alt", "tab"],
+            "previous_app" => &["alt", "shift", "tab"],
+            "next_tab" => &["ctrl", "tab"],
+            "previous_tab" => &["ctrl", "shift", "tab"],
+            "dock" => &["cmd", "t"],
+            "system_search" => &["cmd", "s"],
+            "show_desktop" => &["cmd", "d"],
+            "screenshot" => &["cmd", "shift", "s"],
+            "page_up" => &["pageup"],
+            "page_down" => &["pagedown"],
+            "lock_screen" => &["cmd", "l"],
+            "fullscreen" => &["f11"],
+            "hide_current_app" => &["cmd", "down"],
+            "overview" => &["cmd", "tab"],
+            "file_explorer" => &["cmd", "e"],
+            "clipboard_history" => &["cmd", "v"],
+            "win_input_switch" => &["cmd", "space"],
+            "win_desktop_left" => &["ctrl", "cmd", "left"],
+            "win_desktop_right" => &["ctrl", "cmd", "right"],
+            "snap_left" => &["cmd", "left"],
+            "snap_right" => &["cmd", "right"],
+            "maximize_window" => &["cmd", "up"],
+            "task_manager" => &["ctrl", "shift", "esc"],
+            _ => return Err(format!("当前系统不支持操作：{target}")),
+        };
+        let keys: Vec<String> = chord.iter().map(|s| (*s).to_string()).collect();
+        self.tap_keys(&keys)
+    }
+
+    fn toggle_app(&self, path: &str) -> Result<(), String> {
+        #[cfg(target_os = "windows")]
+        return native::toggle_app(path);
+        #[cfg(not(target_os = "windows"))]
+        {
+            let _ = path;
+            Err("仅支持 Windows".to_string())
+        }
+    }
+
+    fn open_file(&self, path: &str, application: Option<&str>) -> Result<(), String> {
+        if !std::path::Path::new(path).exists() {
+            return Err(format!("找不到：{path}。文件可能已移动，或磁盘尚未连接。"));
+        }
+        if let Some(app) = application {
+            // v0.3.1 `launch_command`: a shortcut picked as the program runs what it points at.
+            #[cfg(target_os = "windows")]
+            let app = if app.to_ascii_lowercase().ends_with(".lnk") {
+                native::resolve_shortcut(app)
+                    .filter(|p| std::path::Path::new(p).exists())
+                    .ok_or_else(|| {
+                        "指定打开方式请选择可执行文件 (.exe)，或指向有效程序的快捷方式".to_string()
+                    })?
+            } else {
+                app.to_string()
+            };
+            Command::new(app)
+                .arg(path)
+                .spawn()
+                .map_err(|e| format!("无法打开文件：{e}"))?;
+            return Ok(());
+        }
+        #[cfg(target_os = "windows")]
+        return native::shell_open(path);
+        #[cfg(not(target_os = "windows"))]
+        {
+            let _ = path;
+            Err("仅支持 Windows".to_string())
+        }
+    }
+
+    fn window_op(&self, op: WindowOp) -> Result<(), String> {
+        match op {
+            WindowOp::Minimize => {
+                #[cfg(target_os = "windows")]
+                return native::minimize_foreground();
+                #[cfg(not(target_os = "windows"))]
+                Err("仅支持 Windows".to_string())
+            }
+            WindowOp::Close => {
+                #[cfg(target_os = "windows")]
+                return native::close_foreground_window();
+                #[cfg(not(target_os = "windows"))]
+                Err("仅支持 Windows".to_string())
+            }
+            WindowOp::QuitApp => {
+                #[cfg(target_os = "windows")]
+                return native::quit_foreground_app();
+                #[cfg(not(target_os = "windows"))]
+                Err("仅支持 Windows".to_string())
+            }
+        }
+    }
+
+    fn run_mac_shortcut(&self, _name: &str) -> Result<(), String> {
+        Err("运行快捷指令仅支持 macOS".to_string())
+    }
+
+    fn list_mac_shortcuts(&self) -> Vec<String> {
+        Vec::new()
+    }
+
+    fn run_ui_element(
+        &self,
+        application: &str,
+        op: UiElementOp,
+        spec: &UiElementSpec,
+    ) -> Result<(), String> {
+        win_run_ui_element(application, op, spec)
+    }
+
+    fn pick_ui_element(&self) -> Result<PickedUiElement, String> {
+        win_pick_ui_element()
+    }
+
+    fn probe_ui_element(
+        &self,
+        target_app: Option<&str>,
+        op: UiElementOp,
+    ) -> Result<Option<PickedUiElement>, String> {
+        win_probe_ui_element(target_app, op)
+    }
+
+    fn list_running_apps(&self) -> Vec<RunningAppInfo> {
+        win_list_running_apps()
+    }
+
+    fn list_app_menus(&self, application: &str) -> Result<Vec<AppMenuEntry>, String> {
+        win_list_app_menus(application)
+    }
+
+    fn pick_path_dialog(&self, kind: &str) -> Result<Option<String>, String> {
+        win_pick_path_dialog(kind)
+    }
+
+    fn run_app_menu(&self, application: &str, path: &[String]) -> Result<(), String> {
+        win_run_app_menu(application, path)
+    }
+
+    fn foreground_app_id(&self) -> Option<String> {
+        #[cfg(target_os = "windows")]
+        return native::foreground_exe_id();
+        #[cfg(not(target_os = "windows"))]
+        None
+    }
+
+    fn focus_chat_input(&self) -> Result<bool, String> {
+        win_focus_chat_input()
+    }
+
+    fn chat_focus_on_switch(&self, app: &str, spec: Option<&UiElementSpec>) {
+        self.chat_focus.on_switch(app, spec);
+    }
+
+    fn chat_focus_for_voice(&self, app: Option<&str>, spec: Option<&UiElementSpec>) {
+        self.chat_focus.for_voice(app, spec);
+    }
+
+    fn scroll_chat_history(
+        &self,
+        app: &str,
+        history: Option<&UiElementSpec>,
+        composer: Option<&UiElementSpec>,
+        up: bool,
+    ) -> Result<bool, String> {
+        #[cfg(target_os = "windows")]
+        {
+            self.chat_focus.scroll(app, history, composer, up);
+            Ok(true)
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            let _ = (app, history, composer, up);
+            Ok(false)
+        }
+    }
+
+    fn probe_history_area(&self, target_app: Option<&str>) -> Result<Option<PickedUiElement>, String> {
+        #[cfg(target_os = "windows")]
+        return crate::win_uia::native::chat::probe_history_area(target_app);
+        #[cfg(not(target_os = "windows"))]
+        {
+            let _ = target_app;
+            Err("仅支持 Windows".to_string())
+        }
+    }
+
+    fn probe_composer(&self, target_app: Option<&str>) -> Result<Option<PickedUiElement>, String> {
+        #[cfg(target_os = "windows")]
+        return crate::win_uia::native::chat::probe_composer(target_app);
+        #[cfg(not(target_os = "windows"))]
+        {
+            let _ = target_app;
+            Err("仅支持 Windows".to_string())
+        }
+    }
+
+    fn chat_focus_forget(&self, app: &str) {
+        self.chat_focus.forget(app);
+    }
+
+    fn chat_focus_statuses(&self) -> Vec<remotehub_runtime::ChatFocusStatusEntry> {
+        self.chat_focus.statuses()
+    }
+
+    fn audio_start(&self, gain_db: f32, switch_default_input: bool) -> Result<(), String> {
+        self.audio.start(gain_db, switch_default_input)
+    }
+
+    fn audio_start_with_device(
+        &self,
+        gain_db: f32,
+        switch_default_input: bool,
+        output_device: Option<&str>,
+    ) -> Result<(), String> {
+        self.audio
+            .start_with_device(gain_db, switch_default_input, output_device)
+    }
+
+    fn audio_feed_pcm16k(&self, pcm_le16: &[u8]) -> Result<(), String> {
+        self.audio.feed_pcm16k(pcm_le16)
+    }
+
+    fn audio_feed_pcm16k_tracked(&self, pcm_le16: &[u8]) -> Result<bool, String> {
+        self.audio.feed_pcm16k_tracked(pcm_le16)
+    }
+
+    fn audio_stop(&self) {
+        self.audio.stop();
+    }
+
+    fn set_voice_take_recording(&self, dir: Option<std::path::PathBuf>) -> bool {
+        self.audio.set_take_recording(dir);
+        true
+    }
+
+    fn check_virtual_mic(&self, output_device: Option<&str>) -> Result<remotehub_runtime::VirtualMicCheck, String> {
+        self.audio.check_loopback(output_device).map(|r| remotehub_runtime::VirtualMicCheck {
+            detected: r.detected,
+            latency_ms: r.latency_ms,
+            tone_over_baseline_db: r.tone_over_baseline_db,
+        })
+    }
+
+    fn audio_recognizer_listening(&self) -> Option<bool> {
+        self.audio.recognizer_listening()
+    }
+
+    fn audio_stop_checked(&self) -> Result<(), String> {
+        self.audio.stop_checked()
+    }
+
+    fn list_audio_output_devices(&self) -> Vec<remotehub_runtime::AudioOutputDeviceInfo> {
+        self.audio.list_output_devices()
+    }
+
+    fn is_virtual_mic_ready(&self) -> bool {
+        self.audio.is_virtual_mic_ready()
+    }
+
+    fn is_audio_device_ready(&self, output_device: Option<&str>) -> Result<(), String> {
+        self.audio.is_device_ready(output_device)
+    }
+
+    fn install_virtual_mic(&self) -> Result<String, String> {
+        let exe = std::env::current_exe()
+            .ok()
+            .and_then(|p| p.parent().map(|d| d.join("10RemoteHubDriverService.exe")))
+            .unwrap_or_else(|| std::path::PathBuf::from("10RemoteHubDriverService.exe"));
+        #[cfg(target_os = "windows")]
+        {
+            let out_file = std::env::temp_dir().join(format!(
+                "remotehub-vbcable-{}-{}.json",
+                std::process::id(),
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_millis())
+                    .unwrap_or(0)
+            ));
+            let args = format!("--install-vbcable --out \"{}\"", out_file.display());
+            let run_res = native::run_elevated_helper(&exe, &args, 120_000, "安装虚拟麦克风");
+            let parsed = std::fs::read_to_string(&out_file)
+                .ok()
+                .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok());
+            let _ = std::fs::remove_file(&out_file);
+
+            if let Err(err) = run_res {
+                if let Some(msg) = parsed
+                    .as_ref()
+                    .and_then(|v| v.get("message").and_then(|m| m.as_str()))
+                {
+                    return Err(msg.to_string());
+                }
+                return Err(err);
+            }
+            let Some(v) = parsed else {
+                return Err(
+                    "虚拟麦克风安装助手未返回有效结果回执，请点击「重新检测」确认状态或重试。"
+                        .to_string(),
+                );
+            };
+            let ok = v.get("ok").and_then(|b| b.as_bool()).unwrap_or(false);
+            let msg = v
+                .get("message")
+                .and_then(|m| m.as_str())
+                .unwrap_or("")
+                .to_string();
+            if !ok {
+                return Err(if msg.is_empty() {
+                    "虚拟麦克风安装未完成，请重试或访问 www.vb-cable.com 手动安装。".to_string()
+                } else {
+                    msg
+                });
+            }
+            Ok(if msg.is_empty() {
+                "虚拟麦克风（VB-CABLE）已安装就绪，并已保留原有系统默认扬声器与麦克风。".to_string()
+            } else {
+                msg
+            })
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            let _ = exe;
+            Err("仅支持 Windows".to_string())
+        }
+    }
+
+    fn autostart_enabled(&self) -> bool {
+        #[cfg(target_os = "windows")]
+        return native::autostart_enabled();
+        #[cfg(not(target_os = "windows"))]
+        false
+    }
+
+    fn set_autostart(&self, enabled: bool) -> Result<(), String> {
+        #[cfg(target_os = "windows")]
+        return native::set_autostart(enabled);
+        #[cfg(not(target_os = "windows"))]
+        {
+            let _ = enabled;
+            Err("仅支持 Windows".to_string())
+        }
+    }
+
+    fn permissions_status(&self) -> PermissionsSnapshot {
+        let helper_path = std::env::current_exe()
+            .ok()
+            .and_then(|p| p.parent().map(|d| d.join("10RemoteHubDriverService.exe")))
+            .unwrap_or_else(|| std::path::PathBuf::from("10RemoteHubDriverService.exe"));
+        PermissionsSnapshot {
+            accessibility_granted: true,
+            input_monitoring_granted: true,
+            virtual_mic_installed: self.is_virtual_mic_ready(),
+            driver_service_installed: helper_path.exists(),
+            platform: "win32".to_string(),
+        }
+    }
+
+    fn open_permission_settings(&self, kind: &str) -> Result<(), String> {
+        if kind == "vbcable" {
+            #[cfg(target_os = "windows")]
+            return native::shell_open("https://vb-audio.com/Cable/");
+            #[cfg(not(target_os = "windows"))]
+            return Ok(());
+        }
+        if kind == "bluetooth" {
+            #[cfg(target_os = "windows")]
+            return native::shell_open("ms-settings:bluetooth");
+            #[cfg(not(target_os = "windows"))]
+            return Ok(());
+        }
+        self.run_common("system_settings")
+    }
+
+    fn list_unlisted_devices(&self) -> Vec<remotehub_runtime::UnlistedDevice> {
+        crate::win_hid_live::list_rejected_bluetooth_remotes()
+    }
+
+    fn list_detected_devices(&self) -> Vec<DetectedDevice> {
+        let mut by_key: BTreeMap<(String, u16, u16), DetectedDevice> = BTreeMap::new();
+        for dev in enumerate_win_hid_devices() {
+            by_key.insert((dev.transport.clone(), dev.vendor, dev.product), dev);
+        }
+        for dev in scan_usb_devices_readonly() {
+            by_key
+                .entry((dev.transport.clone(), dev.vendor, dev.product))
+                .or_insert(dev);
+        }
+        #[cfg(target_os = "windows")]
+        {
+            let backend = native::LiveWindowsDriverBackend;
+            let mut out = Vec::new();
+            for mut dev in by_key.into_values() {
+                if dev.transport != "USB" {
+                    out.push(dev);
+                    continue;
+                }
+                let filter = format!("VID_{:04X}&PID_{:04X}", dev.vendor, dev.product);
+                let matches = native::list_present_usb_instances(&filter);
+                if matches.is_empty() {
+                    out.push(dev);
+                    continue;
+                }
+                // Group present USB interfaces by distinct physical USB device parent so
+                // multi-unit setups expose each concrete instance explicitly.
+                let mut parents = std::collections::BTreeSet::new();
+                for inst in &matches {
+                    let up = inst.to_ascii_uppercase();
+                    if up.contains("&MI_") {
+                        if let Some(p) = backend.parent_instance_id(inst) {
+                            parents.insert(p);
+                        } else {
+                            parents.insert(inst.clone());
+                        }
+                    } else {
+                        parents.insert(inst.clone());
+                    }
+                }
+                if parents.len() <= 1 {
+                    if let Some(inst) = parents.into_iter().next().or_else(|| matches.into_iter().next()) {
+                        dev.id = inst.clone();
+                        dev.instance_id = Some(inst);
+                    }
+                    out.push(dev);
+                } else {
+                    for inst in parents {
+                        let tail = inst
+                            .rsplit('\\')
+                            .next()
+                            .unwrap_or(&inst);
+                        let short = if tail.len() > 10 {
+                            &tail[tail.len() - 10..]
+                        } else {
+                            tail
+                        };
+                        let mut clone = dev.clone();
+                        // Use stable Windows USB instance ID directly so replugging another unit
+                        // never reassigns or swaps dropdown IDs!
+                        clone.id = inst.clone();
+                        clone.name = format!("{} [{}]", dev.name, short);
+                        clone.instance_id = Some(inst);
+                        out.push(clone);
+                    }
+                }
+            }
+            out
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            by_key.into_values().collect()
+        }
+    }
+
+    fn sync_suppressed_keys(
+        &self,
+        _vendor: u16,
+        _product: u16,
+        triggers: &[String],
+    ) -> Result<(), String> {
+        if let Some(sink) = self.suppression_sink.lock().unwrap().as_ref() {
+            sink(triggers);
+        }
+        Ok(())
+    }
+
+    fn trigger_exclusive_takeover(&self, enable: bool) -> Result<String, String> {
+        self.trigger_exclusive_takeover_for(enable, None, None, None)
+    }
+
+    fn trigger_exclusive_takeover_for(
+        &self,
+        enable: bool,
+        vendor: Option<u16>,
+        product: Option<u16>,
+        instance_id: Option<&str>,
+    ) -> Result<String, String> {
+        let exe = std::env::current_exe()
+            .ok()
+            .and_then(|p| p.parent().map(|d| d.join("10RemoteHubDriverService.exe")))
+            .unwrap_or_else(|| std::path::PathBuf::from("10RemoteHubDriverService.exe"));
+        let mut arg_parts = vec![if enable {
+            "--install-takeover".to_string()
+        } else {
+            "--uninstall-restore".to_string()
+        }];
+        if let Some(inst) = instance_id.map(str::trim).filter(|s| !s.is_empty()) {
+            if inst.contains('"') || inst.bytes().any(|b| b.is_ascii_control()) {
+                return Err("目标设备实例标识格式无效".to_string());
+            }
+            arg_parts.push(format!("--instance \"{inst}\""));
+        }
+        if let (Some(v), Some(p)) = (vendor, product) {
+            if v != 0 || p != 0 {
+                arg_parts.push(format!("--vid {v:04X}"));
+                arg_parts.push(format!("--pid {p:04X}"));
+            }
+        }
+        #[cfg(target_os = "windows")]
+        {
+            let stamp = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_millis())
+                .unwrap_or(0);
+            let out_file = std::env::temp_dir().join(format!(
+                "remotehub-drv-{}-{stamp}.json",
+                std::process::id(),
+            ));
+            arg_parts.push(format!("--out \"{}\"", out_file.display()));
+
+            let confirm_sink = self.confirm_sink.lock().unwrap().clone();
+            let (confirm_file, stage_file) = if enable && confirm_sink.is_some() {
+                let cf = std::env::temp_dir().join(format!(
+                    "remotehub-confirm-{}-{stamp}.txt",
+                    std::process::id(),
+                ));
+                let sf = std::env::temp_dir().join(format!(
+                    "remotehub-stage-{}-{stamp}.txt",
+                    std::process::id(),
+                ));
+                arg_parts.push(format!("--confirm-file \"{}\"", cf.display()));
+                arg_parts.push("--confirm-seconds 30".to_string());
+                arg_parts.push(format!("--stage-file \"{}\"", sf.display()));
+                *self.pending_confirm_file.lock().unwrap() = Some(cf.clone());
+                (Some(cf), Some(sf))
+            } else {
+                (None, None)
+            };
+
+            let args = arg_parts.join(" ");
+            let run_res = native::run_elevated_helper_with_stage(
+                &exe,
+                &args,
+                // takeover + 30 s confirmation + rollback of two interfaces (each may restart the parent)
+                120_000,
+                if enable { "接管接收器" } else { "还原系统驱动" },
+                stage_file.as_deref(),
+                |secs_opt| {
+                    if let Some(ref sink) = confirm_sink {
+                        match secs_opt {
+                            Some(secs) => sink(true, secs),
+                            None => sink(false, 0),
+                        }
+                    }
+                },
+            );
+            *self.pending_confirm_file.lock().unwrap() = None;
+            if let Some(cf) = confirm_file {
+                let _ = std::fs::remove_file(cf);
+            }
+            if let Some(sf) = stage_file {
+                let _ = std::fs::remove_file(sf);
+            }
+            let parsed = std::fs::read_to_string(&out_file)
+                .ok()
+                .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok());
+            let _ = std::fs::remove_file(&out_file);
+
+            if let Err(err) = run_res {
+                if let Some(msg) = parsed
+                    .as_ref()
+                    .and_then(|v| v.get("message").and_then(|m| m.as_str()))
+                {
+                    return Err(msg.to_string());
+                }
+                return Err(err);
+            }
+            let Some(v) = parsed else {
+                return Err(
+                    "驱动管理助手未返回有效结果回执，无法确认切换或恢复是否生效；请重新插拔设备后重试。"
+                        .to_string(),
+                );
+            };
+            let ok = v.get("ok").and_then(|b| b.as_bool()).unwrap_or(false);
+            let msg = v
+                .get("message")
+                .and_then(|m| m.as_str())
+                .unwrap_or("")
+                .to_string();
+            if !ok {
+                return Err(if msg.is_empty() {
+                    "接收器模式切换未完成，请检查设备是否已插入。".to_string()
+                } else {
+                    msg
+                });
+            }
+            Ok(if msg.is_empty() {
+                if enable {
+                    "已接管接收器，并确认可以正常读取。".to_string()
+                } else {
+                    "已恢复系统默认驱动并验证通过。".to_string()
+                }
+            } else {
+                msg
+            })
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            let _ = (exe, arg_parts, &self.confirm_sink);
+            Ok(if enable {
+                "专属接收组件已就绪。".to_string()
+            } else {
+                "已恢复系统默认驱动。".to_string()
+            })
+        }
+    }
+
+    fn confirm_exclusive_takeover(&self, keep: bool) -> Result<(), String> {
+        let maybe_path = self.pending_confirm_file.lock().unwrap().clone();
+        let Some(path) = maybe_path else {
+            return Ok(());
+        };
+        std::fs::write(&path, if keep { "keep" } else { "revert" })
+            .map_err(|e| format!("无法写入驱动确认指令：{e}"))
+    }
+}
+
+#[cfg(test)]
+mod window_op_tests {
+    use super::*;
+
+    #[test]
+    fn desktop_and_taskbar_are_never_closed() {
+        for class in ["Progman", "WorkerW", "Shell_TrayWnd", "Shell_SecondaryTrayWnd"] {
+            assert!(is_shell_window_class(class), "{class}");
+        }
+        assert!(!is_shell_window_class("Notepad"));
+        assert!(!is_shell_window_class("CabinetWClass"), "a File Explorer window may be closed");
+    }
+
+    #[test]
+    fn quitting_skips_processes_that_host_other_windows() {
+        assert!(is_system_host_exe("explorer.exe"));
+        assert!(is_system_host_exe("ApplicationFrameHost.exe"));
+        assert!(!is_system_host_exe("notepad.exe"));
+    }
+}

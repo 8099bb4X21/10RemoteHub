@@ -1,0 +1,55 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>PayloadContent</key>
+	<array>
+		<dict>
+			<key>PayloadDisplayName</key>
+			<string>蓝牙子系统日志</string>
+			<key>PayloadIdentifier</key>
+			<string>org.remotehub.bluetooth-logging.logging</string>
+			<key>PayloadType</key>
+			<string>com.apple.system.logging</string>
+			<key>PayloadUUID</key>
+			<string>00B9759D-167F-42A9-9B93-86ACB124B8CB</string>
+			<key>PayloadVersion</key>
+			<integer>1</integer>
+			<key>Subsystems</key>
+			<dict>
+				<key>com.apple.bluetooth</key>
+				<dict>
+					<key>DEFAULT-OPTIONS</key>
+					<dict>
+						<key>Enable-Private-Data</key>
+						<true/>
+						<key>Level</key>
+						<dict>
+							<key>Enable</key>
+							<string>Debug</string>
+						</dict>
+					</dict>
+				</dict>
+			</dict>
+		</dict>
+	</array>
+	<key>PayloadDescription</key>
+	<string>只对系统蓝牙子系统（com.apple.bluetooth）打开调试级与原始数据日志，不写入磁盘，用于让 10RemoteHub 找回被 macOS 丢弃的遥控器按键。可随时在「系统设置 → 通用 → 设备管理」中移除。</string>
+	<key>PayloadDisplayName</key>
+	<string>10RemoteHub 补键组件</string>
+	<key>PayloadIdentifier</key>
+	<string>org.remotehub.bluetooth-logging</string>
+	<key>PayloadOrganization</key>
+	<string>10RemoteHub</string>
+	<key>PayloadRemovalDisallowed</key>
+	<false/>
+	<key>PayloadScope</key>
+	<string>System</string>
+	<key>PayloadType</key>
+	<string>Configuration</string>
+	<key>PayloadUUID</key>
+	<string>16C07C5C-C861-44EF-B595-155ADB0D94D3</string>
+	<key>PayloadVersion</key>
+	<integer>1</integer>
+</dict>
+</plist>

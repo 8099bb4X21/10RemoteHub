@@ -1,0 +1,17 @@
+[package]
+name = "remotehub-core"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license = "MIT"
+description = "Platform-independent 10RemoteHub 1.0 core: protocols, HID parser, gesture/nine-key engine, config v2, diagnostics"
+
+[dependencies]
+remotehub-codec-g7221 = { path = "../codec-g7221" }
+remotehub-codec-adpcm = { path = "../codec-adpcm" }
+remotehub-codec-msbc = { path = "../codec-msbc" }
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+sha2.workspace = true
+uuid.workspace = true

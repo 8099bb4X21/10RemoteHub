@@ -1,0 +1,15 @@
+[package]
+name = "remotehub-ble-hci-direct"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license = "MIT"
+description = "Lightweight pure-Rust USB Bluetooth HCI direct stack, 0BDA:* firmware staging, and BLE HOGP/voice client"
+
+[dependencies]
+remotehub-core = { path = "../core" }
+getrandom = "0.4"
+nusb.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true

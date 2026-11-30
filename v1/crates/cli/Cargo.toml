@@ -1,0 +1,18 @@
+[package]
+name = "remotehub-cli"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license = "MIT"
+description = "Fast native agent CLI for 10RemoteHub 1.0 configuration and diagnostics"
+
+[[bin]]
+name = "10remotehub-cli"
+path = "src/main.rs"
+
+[dependencies]
+remotehub-core = { path = "../core" }
+remotehub-runtime = { path = "../runtime" }
+clap.workspace = true
+serde.workspace = true
+serde_json.workspace = true
