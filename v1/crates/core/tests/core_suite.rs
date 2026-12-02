@@ -2238,3 +2238,121 @@ fn hid_msbc_whole_frame_notifications_decode_like_split_ones() {
     two.extend_from_slice(&whole[1].1);
     assert_eq!(s.feed(6, &two, 0).pcm_16k.len(), 2 * 240);
 }
+
+#[test]
+fn short_ble_hid_report_decodes_complete_fields_without_truncation() {
+    use remotehub_core::hid_reports::{HidError, HidReports};
+    // Exact Consumer Control Report ID 2 from `18D1:9450` (0x011B): 16-bit Consumer usage
+    // followed by a trailing 8-bit NullState Numeric Key Pad field (24 bits declared total),
+    // while the firmware sends 2-byte notifications (`[0x43, 0x00]`).
+    let report_map: [u8; 42] = [
+        0x05, 0x0c, 0x09, 0x01, 0xa1, 0x01, 0x85, 0x02, 0x19, 0x00, 0x2a, 0x9c, 0x02, 0x15, 0x00,
+        0x26, 0x9c, 0x02, 0x95, 0x01, 0x75, 0x10, 0x81, 0x00, 0x09, 0x02, 0xa1, 0x02, 0x05, 0x09,
+        0x19, 0x01, 0x29, 0x0a, 0x15, 0x01, 0x25, 0x0a, 0x95, 0x01, 0x75, 0x08,
+    ];
+    let mut desc = report_map.to_vec();
+    desc.extend_from_slice(&[0x81, 0x40, 0xc0, 0xc0]);
+    let mut parser = HidReports::parse(&desc).unwrap();
+    assert_eq!(
+        parser.decode(&[0x02, 0x43, 0x00]).unwrap(),
+        vec![("hid:12:67".to_string(), true)]
+    );
+    assert_eq!(
+        parser.decode(&[0x02, 0x00, 0x00]).unwrap(),
+        vec![("hid:12:67".to_string(), false)]
+    );
+    assert_eq!(parser.decode(&[0x02]), Err(HidError::ReportTruncated));
+}
+
+#[test]
+fn mouse_move_serde_and_opener_conflict_validation() {
+    use remotehub_core::model::{AppLayer, Button, GestureSlot, MouseMoveSpec, Profile};
+    use std::collections::BTreeMap;
+
+    let mut bindings = BTreeMap::new();
+    bindings.insert("up".into(), "b-up".into());
+    bindings.insert("down".into(), "b-down".into());
+    bindings.insert("left".into(), "b-left".into());
+    bindings.insert("right".into(), "b-right".into());
+    bindings.insert("ok".into(), "b-ok".into());
+    bindings.insert("back".into(), "b-back".into());
+
+    let act = Action::MouseMove {
+        spec: MouseMoveSpec {
+            bindings: bindings.clone(),
+        },
+    };
+    let json = serde_json::to_string(&act).unwrap();
+    let parsed: Action = serde_json::from_str(&json).unwrap();
+    assert_eq!(parsed, act);
+
+    // Allowed on single, double, and long gestures (validate action directly)
+    act.validate(Some("darwin")).unwrap();
+    act.validate(Some("win32")).unwrap();
+
+    let make_btn = |id: &str, trigger: &str, role: &str| Button {
+        id: id.into(),
+        name: id.into(),
+        trigger: trigger.into(),
+        extra_triggers: Vec::new(),
+        role: role.into(),
+        rect: [0.0, 0.0, 0.1, 0.1],
+        action: Action::None,
+        double_action: Action::None,
+        long_action: Action::None,
+        raw_packet: None,
+    };
+
+    // Valid profile: opener ("b-home") is NOT one of the 5 control slots
+    let mut home = make_btn("b-home", "hid:12:547", "");
+    home.long_action = act.clone();
+    let profile = Profile {
+        id: "p1".into(),
+        name: "默认".into(),
+        vendor: 0x18D1,
+        product: 0x9450,
+        image: String::new(),
+        version: 1,
+        buttons: vec![
+            home,
+            make_btn("b-up", "hid:7:82", "up"),
+            make_btn("b-down", "hid:7:81", "down"),
+            make_btn("b-left", "hid:7:80", "left"),
+            make_btn("b-right", "hid:7:79", "right"),
+            make_btn("b-ok", "hid:7:40", "ok"),
+            make_btn("b-back", "hid:12:548", "back"),
+        ],
+        app_layers: Vec::new(),
+    };
+    profile.validate(Some("darwin")).unwrap();
+
+    // Invalid: opener ("b-ok") conflicts with one of the 5 control slots
+    let mut bad_profile = profile.clone();
+    bad_profile.buttons[5].long_action = act.clone();
+    let err = bad_profile.validate(Some("darwin")).unwrap_err().to_string();
+    assert!(err.contains("不能同时作为方向键或确定键"), "{err}");
+
+    // Invalid: app_layer override also rejects opener conflict
+    let mut bad_layer = profile.clone();
+    bad_layer.app_layers.push(AppLayer {
+        id: "l1".into(),
+        app_id: "com.apple.Safari".into(),
+        name: "Safari".into(),
+        enabled: true,
+        overrides: BTreeMap::from([(
+            "b-left".into(),
+            BTreeMap::from([(GestureSlot::Double, act.clone())]),
+        )]),
+    });
+    assert!(bad_layer.validate(Some("darwin")).is_err());
+
+    // Invalid: duplicate button bound to two slots
+    let mut dup_bindings = bindings.clone();
+    dup_bindings.insert("right".into(), "b-left".into());
+    let dup = Action::MouseMove {
+        spec: MouseMoveSpec {
+            bindings: dup_bindings,
+        },
+    };
+    assert!(dup.validate(Some("darwin")).is_err());
+}

@@ -12,6 +12,10 @@ pub const FEED_DEVICE_NAME: &str = "10RemoteHub Audio Feed";
 pub const MIC_DEVICE_NAME: &str = "10RemoteHub Microphone";
 pub const MIC_DEVICE_UID: &str = "RemoteHubAudioDevice_UID";
 
+/// macOS IMEs (e.g. DoubaoIme) debounce `kAudioHardwarePropertyDefaultInputDevice` by ~300 ms;
+/// waiting 340 ms after switching the default input prevents mid-utterance capture restarts.
+pub const MAC_POST_SWITCH_TRIGGER_DELAY_MS: u64 = 340;
+
 /// Scale signed 16-bit little-endian PCM by `gain_db` with safe saturation.
 pub fn apply_gain_pcm16_le(pcm: &[u8], gain_db: f32) -> Vec<u8> {
     if (gain_db - 0.0).abs() < 0.05 {
@@ -448,6 +452,9 @@ mod native {
         mic_id: AudioDeviceID,
         previous_input: Option<AudioDeviceID>,
         gain_db: f32,
+        /// Total delay (ms) from `LiveStream::start` entry until the OS default-input switch has
+        /// settled for `MAC_POST_SWITCH_TRIGGER_DELAY_MS` (compensates for cold CoreAudio setup).
+        post_switch_delay_ms: u64,
     }
 
     unsafe impl Send for LiveStream {}
@@ -458,6 +465,7 @@ mod native {
             switch_default_input: bool,
             output_device: Option<&str>,
         ) -> Result<Self, (String, Option<(AudioDeviceID, AudioDeviceID)>)> {
+            let start_t = std::time::Instant::now();
             let (mic_id, feed_uid) = find_target_output_device(output_device).ok_or_else(|| {
                 let msg = if let Some(wanted) =
                     output_device.map(str::trim).filter(|s| !s.is_empty())
@@ -469,7 +477,7 @@ mod native {
                 (msg, None)
             })?;
 
-            let previous_input = if switch_default_input {
+            let (previous_input, post_switch_delay_ms) = if switch_default_input {
                 let prev = get_default_input().ok_or_else(|| {
                     (
                         "无法读取当前系统默认输入设备，已拒绝改写默认麦克风以保护原设置。"
@@ -481,12 +489,16 @@ mod native {
                     if !set_default_input(mic_id) {
                         return Err(("无法切换系统默认输入设备到虚拟麦克风。".to_string(), None));
                     }
-                    Some(prev)
+                    let switch_overhead_ms = (start_t.elapsed().as_millis() as u64).min(500);
+                    (
+                        Some(prev),
+                        switch_overhead_ms.saturating_add(MAC_POST_SWITCH_TRIGGER_DELAY_MS),
+                    )
                 } else {
-                    None
+                    (None, 0)
                 }
             } else {
-                None
+                (None, 0)
             };
 
             let restore_if_still_ours =
@@ -605,6 +617,7 @@ mod native {
                 mic_id,
                 previous_input,
                 gain_db,
+                post_switch_delay_ms,
             })
         }
 
@@ -621,6 +634,10 @@ mod native {
                 q.extend(&scaled);
             }
             !dropped
+        }
+
+        pub fn post_switch_delay_ms(&self) -> u64 {
+            self.post_switch_delay_ms
         }
 
         pub fn stop_checked(&mut self) -> Result<(), String> {
@@ -857,6 +874,16 @@ impl MacAudioBridge {
             let _ = pcm;
             Ok(true)
         }
+    }
+
+    pub fn post_switch_trigger_delay_ms(&self) -> u64 {
+        #[cfg(target_os = "macos")]
+        {
+            if let Some(s) = self.active.lock().unwrap().as_ref() {
+                return s.post_switch_delay_ms();
+            }
+        }
+        0
     }
 
     pub fn stop(&self) {

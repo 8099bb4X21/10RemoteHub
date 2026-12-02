@@ -7,6 +7,7 @@
  */
 
 import { useEffect, useMemo, useState } from "react";
+import { mouseMoveStatus } from "../mouseMove";
 import { nineKeyStatus } from "../nineKey";
 import { pickPathDialog } from "../api";
 import {
@@ -61,6 +62,8 @@ interface InspectorProps {
   onPendingTextChange?: (pending: { save: () => void } | null) => void;
   /** Open the nine-key key registration panel for the current gesture. */
   onOpenNineKey?: () => void;
+  /** Open the mouse-move key registration panel for the current gesture. */
+  onOpenMouseMove?: () => void;
 }
 
 export function Inspector({
@@ -87,6 +90,7 @@ export function Inspector({
   onRemoveButton,
   onPendingTextChange,
   onOpenNineKey,
+  onOpenMouseMove,
 }: InspectorProps) {
   const [draftChip, setDraftChip] = useState<string | null>(null);
 
@@ -185,6 +189,9 @@ export function Inspector({
         // v0.3.1: register (or confirm auto-identified) keys first; the action is saved from there.
         setDraftChip(null);
         onOpenNineKey?.();
+      } else if (ident === "mouse_move") {
+        setDraftChip(null);
+        onOpenMouseMove?.();
       }
       return;
     }
@@ -602,6 +609,22 @@ export function Inspector({
               onClick={() => onOpenNineKey?.()}
             >
               调整九键键位…
+            </button>
+          </div>
+        )}
+
+        {!voiceKey && activeChip === "mouse_move" && savedAction.kind === "mouse_move" && (
+          <div className="rh-inline-editor">
+            <div className="rh-card-caption">
+              {mouseMoveStatus(profileButtons, savedAction.spec, button.id)}
+            </div>
+            <button
+              type="button"
+              className="rh-btn is-sm is-primary"
+              title="重新指定鼠标移动模式的上、下、左、右、确定及可选返回键（触发键不可与 5 个控制键重合）。"
+              onClick={() => onOpenMouseMove?.()}
+            >
+              调整鼠标控制键…
             </button>
           </div>
         )}

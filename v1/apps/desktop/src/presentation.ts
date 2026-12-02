@@ -72,6 +72,7 @@ export const KIND_TITLES: Record<string, string> = {
   close_window: "关闭当前窗口",
   quit_app: "退出当前应用",
   mouse: "鼠标按键",
+  mouse_move: "鼠标移动模式",
   repeat_single: "连发单击动作",
 };
 
@@ -109,7 +110,7 @@ export interface PaletteGroup {
 
 const RAW_PALETTE: readonly [string, readonly string[]][] = [
   ["按键与应用", ["shortcut", "text", "macro", "toggle_app", "file", "mac_shortcut", "hold", "latch"]],
-  ["鼠标", ["mouse:left", "mouse:right", "mouse:middle"]],
+  ["鼠标", ["mouse:left", "mouse:right", "mouse:middle", "mouse_move"]],
   ["界面与菜单", ["ui_element", "app_menu"]],
   ["浮层与方案", ["grid", "cheat_sheet", "cycle_profile", "nine_key"]],
   [
@@ -353,6 +354,7 @@ export function needsInlineEditor(chip: string): boolean {
     "ui_element",
     "app_menu",
     "nine_key",
+    "mouse_move",
     "mac_shortcut",
   ].includes(chip);
 }
@@ -391,6 +393,8 @@ export function defaultActionForChip(id: string): ActionData {
       };
     case "nine_key":
       return { kind: "nine_key", spec: {} };
+    case "mouse_move":
+      return { kind: "mouse_move", spec: {} };
     case "ui_element":
       return {
         kind: "ui_element",
@@ -527,6 +531,8 @@ const KIND_HINTS: Record<string, string> = {
   "mouse:left": "当前光标处模拟鼠标左键（独占整颗按键：短按左击 · 连按双击 · 按住不放即鼠标长按，松手释放）。",
   "mouse:right": "当前光标处模拟鼠标右键（独占整颗按键：短按右击 · 按住不放即保持按下，松手释放）。",
   "mouse:middle": "当前光标处模拟鼠标中键（独占整颗按键：短按中键点击 · 按住不放即保持按下，松手释放）。",
+  mouse_move:
+    "进入鼠标移动模式（支持单击/双击/长按触发）：用方向键移动光标（按住加速、支持斜向），确定键左击/长按拖拽/连按双击，且点击后保持在模式内；再按触发键或返回键退出。",
   app: "旧配置：每次按下都打开这个应用。改用「打开 / 收起 App」可在前台时收起。",
   toggle_app: "未运行时启动；在后台时显示；已在前台时收起。",
   file: "用系统默认应用打开，也可以指定打开方式。",

@@ -232,6 +232,8 @@ fn ble_smp_crypto_vectors_and_justworks_full_handshake() {
         other => panic!("expected PairingReq, got {other:?}"),
     };
     assert_eq!(preq[0], SMP_OP_PAIRING_REQ);
+    assert_eq!(preq[5], 0x03); // Initiator offers EncKey | IdKey
+    assert_eq!(preq[6], 0x03); // Responder asked for EncKey | IdKey
 
     let pres = [SMP_OP_PAIRING_RSP, 0x03, 0x00, 0x01, 0x10, 0x00, 0x01];
     let mconfirm_pdu = match init.on_smp_pdu(&pres) {
@@ -276,6 +278,40 @@ fn ble_smp_crypto_vectors_and_justworks_full_handshake() {
         }
     );
     assert_eq!(init.phase, SmpPhase::Bonded);
+    assert!(init.take_initiator_key_pdus().is_empty());
+
+    // 3b. Bidirectional EncKey | IdKey distribution: waits for responder's IRK + Identity Address
+    //     before completing the bond, then emits initiator's EncKey + IdKey (including local BD_ADDR).
+    let mut bi = SmpJustWorksInitiator::new(0x00, ia_le, 0x00, ra_le, mrand);
+    let preq_bi = bi.start_pairing();
+    let pres_bi = [SMP_OP_PAIRING_RSP, 0x03, 0x00, 0x01, 0x10, 0x03, 0x03];
+    assert!(matches!(bi.on_smp_pdu(&pres_bi), SmpAction::SendSmp(_)));
+    let mut preq_bi_arr = [0u8; 7];
+    preq_bi_arr.copy_from_slice(&preq_bi);
+    let sconfirm_bi = smp_c1(&[0u8; 16], &srand, &preq_bi_arr, &pres_bi, 0x00, &ia_le, 0x00, &ra_le);
+    let mut sc_bi = vec![SMP_OP_PAIRING_CONFIRM];
+    sc_bi.extend_from_slice(&sconfirm_bi);
+    assert!(matches!(bi.on_smp_pdu(&sc_bi), SmpAction::SendSmp(_)));
+    assert!(matches!(bi.on_smp_pdu(&srand_pdu), SmpAction::StartEncryption { .. }));
+    assert_eq!(bi.on_encryption_change(0x00, 0x01), SmpAction::Encrypted);
+    assert_eq!(bi.on_smp_pdu(&enc_info), SmpAction::None);
+    // Responder advertised IdKey (0x02) too, so MasterIdent alone must wait for IdentInfo + IdentAddr.
+    assert_eq!(bi.on_smp_pdu(&mid), SmpAction::None);
+    let mut irk_pdu = vec![SMP_OP_IDENT_INFO];
+    irk_pdu.extend_from_slice(&[0x33; 16]);
+    assert_eq!(bi.on_smp_pdu(&irk_pdu), SmpAction::None);
+    let mut id_addr_pdu = vec![SMP_OP_IDENT_ADDR_INFO, 0x00];
+    id_addr_pdu.extend_from_slice(&ra_le);
+    assert!(matches!(bi.on_smp_pdu(&id_addr_pdu), SmpAction::BondReady { .. }));
+    let init_pdus = bi.take_initiator_key_pdus();
+    assert_eq!(init_pdus.len(), 4);
+    assert_eq!(init_pdus[0][0], SMP_OP_ENCRYPTION_INFO);
+    assert_eq!(init_pdus[1][0], SMP_OP_MASTER_IDENT);
+    assert_eq!(init_pdus[2][0], SMP_OP_IDENT_INFO);
+    assert_eq!(init_pdus[3][0], SMP_OP_IDENT_ADDR_INFO);
+    assert_eq!(init_pdus[3][1], 0x00);
+    assert_eq!(&init_pdus[3][2..8], &ia_le);
+    assert!(bi.take_initiator_key_pdus().is_empty());
 
     // Confirm mismatch MUST emit PairingFailed (Confirm Value Failed = 0x04)
     let mut bad = SmpJustWorksInitiator::new(0x00, ia_le, 0x01, ra_le, mrand);
@@ -352,10 +388,11 @@ fn round2_ble_enhanced_conn_smp_key_size_external_policy_and_peer_dto() {
     assert_eq!(cc.peer_addr_type, 1);
     assert_eq!(cc.peer_addr_le, [0x66, 0x55, 0x44, 0x33, 0x22, 0x11]);
 
-    // R2-05: Initiator key distribution must be 0x00, and negotiated 12-byte key size masks STK[12..16] to 0!
+    // R2-05: Initiator now distributes EncKey | IdKey (0x03) per Core Spec Phase 3 so strict HID
+    // remotes commit the bond with our Identity Address, and negotiated 12-byte key size masks STK[12..16] to 0!
     let req = encode_smp_justworks_pairing_req();
-    assert_eq!(req[5], 0x00, "initiator_key_dist must be 0 when initiator distributes no keys");
-    assert_eq!(req[6], 0x01);
+    assert_eq!(req[5], SMP_KEY_DIST_ENC | SMP_KEY_DIST_ID);
+    assert_eq!(req[6], SMP_KEY_DIST_ENC | SMP_KEY_DIST_ID);
 
     let ia = [0xA6, 0xA5, 0xA4, 0xA3, 0xA2, 0xA1];
     let ra = [0xB6, 0xB5, 0xB4, 0xB3, 0xB2, 0xB1];

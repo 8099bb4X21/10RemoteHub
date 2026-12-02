@@ -24,6 +24,6 @@ pub use platform::{
 };
 pub use usb_0416::{Usb0416Collector, Usb0416VoiceHandle, scan_usb_devices_readonly, set_usb0416_paused};
 pub use voice_session::{
-    MAX_RECORD_MS, VoiceEvent, VoiceOwner, VoiceSession, WAV_TEST_MAX_SECONDS, apply_gain_db,
-    decode_wav_to_pcm16k, pcm_level_percent,
+    MAX_RECORD_MS, PcmTakeSummary, VoiceEvent, VoiceOwner, VoiceSession, WAV_TEST_MAX_SECONDS,
+    apply_gain_db, decode_wav_to_pcm16k, pcm_level_percent,
 };

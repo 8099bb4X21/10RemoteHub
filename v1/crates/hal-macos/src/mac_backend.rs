@@ -9,8 +9,8 @@ use crate::mac_ax::{
     mac_probe_ui_element, mac_run_app_menu, mac_run_ui_element,
 };
 use crate::mac_keys::{
-    cg_mouse_button, cg_mouse_double_click, cg_scroll, cg_send_keys, cg_send_media,
-    cg_symbolic_hotkey, cg_tap_keys, cg_type_text, mac_frontmost_bundle_id,
+    cg_mouse_button, cg_mouse_double_click, cg_move_mouse_delta, cg_scroll, cg_send_keys,
+    cg_send_media, cg_symbolic_hotkey, cg_tap_keys, cg_type_text, mac_frontmost_bundle_id,
 };
 use crate::shortcuts::launch_mac_shortcut;
 use remotehub_core::model::{MouseAction, UiElementOp, UiElementSpec};
@@ -240,6 +240,10 @@ impl PlatformBackend for MacPlatformBackend {
 
     fn mouse_double_click(&self) -> Result<(), String> {
         cg_mouse_double_click()
+    }
+
+    fn move_mouse_delta(&self, dx: i32, dy: i32) -> Result<(), String> {
+        cg_move_mouse_delta(dx, dy)
     }
 
     fn type_text(&self, text: &str, enter: bool) -> Result<(), String> {
@@ -528,6 +532,10 @@ end try"#
 
     fn audio_feed_pcm16k_tracked(&self, pcm_le16: &[u8]) -> Result<bool, String> {
         self.audio.feed_pcm16k_tracked(pcm_le16)
+    }
+
+    fn audio_post_switch_trigger_delay_ms(&self) -> u64 {
+        self.audio.post_switch_trigger_delay_ms()
     }
 
     fn audio_stop(&self) {

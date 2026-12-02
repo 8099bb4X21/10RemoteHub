@@ -40,7 +40,12 @@ pub const SMP_OP_PAIRING_RANDOM: u8 = 0x04;
 pub const SMP_OP_PAIRING_FAILED: u8 = 0x05;
 pub const SMP_OP_ENCRYPTION_INFO: u8 = 0x06;
 pub const SMP_OP_MASTER_IDENT: u8 = 0x07;
+pub const SMP_OP_IDENT_INFO: u8 = 0x08;
+pub const SMP_OP_IDENT_ADDR_INFO: u8 = 0x09;
 pub const SMP_OP_SECURITY_REQ: u8 = 0x0B;
+
+pub const SMP_KEY_DIST_ENC: u8 = 0x01;
+pub const SMP_KEY_DIST_ID: u8 = 0x02;
 
 // ATT Opcodes & security error codes
 pub const ATT_OP_READ_BY_GROUP_TYPE_REQ: u8 = 0x10;
@@ -188,7 +193,11 @@ pub fn encode_le_start_encryption(
     encode_hci_command(HCI_OP_LE_START_ENCRYPTION, &p)
 }
 
-/// Build an SMP JustWorks Pairing Request (NoInputNoOutput, Bonding=1, MaxKeySize=16, Responder EncKey only).
+/// Build an SMP JustWorks Pairing Request (NoInputNoOutput, Bonding=1, MaxKeySize=16, EncKey|IdKey).
+/// Offering both EncKey and IdKey matches macOS/Android TV/Windows centrals: strict BLE HID
+/// remotes (such as Chromecast Remote 18D1:9450) rely on receiving the central's Identity Address
+/// (`SMP_OP_IDENT_ADDR_INFO`) in Phase 3 before committing the bond to NVRAM, otherwise reconnects
+/// fail with HCI status 0x06 (PIN or Key Missing).
 pub fn encode_smp_justworks_pairing_req() -> [u8; 7] {
     [
         SMP_OP_PAIRING_REQ,
@@ -196,8 +205,8 @@ pub fn encode_smp_justworks_pairing_req() -> [u8; 7] {
         0x00, // OOB: not present
         0x01, // AuthReq: Bonding (0x01)
         0x10, // Max encryption key size: 16 bytes
-        0x00, // Initiator key distribution: none (only responder EncKey is exchanged)
-        0x01, // Responder key distribution: EncKey (LTK + EDIV/Rand)
+        SMP_KEY_DIST_ENC | SMP_KEY_DIST_ID, // Initiator key dist: EncKey + IdKey
+        SMP_KEY_DIST_ENC | SMP_KEY_DIST_ID, // Responder key dist: EncKey + IdKey
     ]
 }
 
@@ -395,10 +404,15 @@ pub struct SmpJustWorksInitiator {
     preq: [u8; 7],
     pres: [u8; 7],
     negotiated_key_size: u8,
+    init_key_dist: u8,
+    resp_key_dist: u8,
     sconfirm_le: [u8; 16],
     ltk_hex: Option<String>,
     ediv: Option<u16>,
     rand_hex: Option<String>,
+    resp_got_irk: bool,
+    resp_got_id_addr: bool,
+    init_keys_sent: bool,
 }
 
 impl SmpJustWorksInitiator {
@@ -419,21 +433,35 @@ impl SmpJustWorksInitiator {
             preq: encode_smp_justworks_pairing_req(),
             pres: [0u8; 7],
             negotiated_key_size: 16,
+            init_key_dist: 0,
+            resp_key_dist: SMP_KEY_DIST_ENC,
             sconfirm_le: [0u8; 16],
             ltk_hex: None,
             ediv: None,
             rand_hex: None,
+            resp_got_irk: false,
+            resp_got_id_addr: false,
+            init_keys_sent: false,
         }
     }
 
     pub fn start_pairing(&mut self) -> Vec<u8> {
         self.preq = encode_smp_justworks_pairing_req();
         self.negotiated_key_size = 16;
+        self.init_key_dist = 0;
+        self.resp_key_dist = SMP_KEY_DIST_ENC;
         self.phase = SmpPhase::AwaitingPairingRsp;
         self.ltk_hex = None;
         self.ediv = None;
         self.rand_hex = None;
+        self.resp_got_irk = false;
+        self.resp_got_id_addr = false;
+        self.init_keys_sent = false;
         self.preq.to_vec()
+    }
+
+    pub fn negotiated_key_dist(&self) -> (u8, u8) {
+        (self.init_key_dist, self.resp_key_dist)
     }
 
     pub fn on_smp_pdu(&mut self, pdu: &[u8]) -> SmpAction {
@@ -464,6 +492,8 @@ impl SmpJustWorksInitiator {
                     return SmpAction::SendSmp(vec![SMP_OP_PAIRING_FAILED, 0x06]);
                 }
                 self.negotiated_key_size = key_size;
+                self.init_key_dist = self.preq[5] & self.pres[5] & (SMP_KEY_DIST_ENC | SMP_KEY_DIST_ID);
+                self.resp_key_dist = self.preq[6] & self.pres[6] & (SMP_KEY_DIST_ENC | SMP_KEY_DIST_ID);
                 let tk = [0u8; 16]; // JustWorks TK = 0
                 let mconfirm = smp_c1(
                     &tk,
@@ -521,7 +551,7 @@ impl SmpJustWorksInitiator {
             SMP_OP_ENCRYPTION_INFO if matches!(self.phase, SmpPhase::Encrypted | SmpPhase::Bonded) => {
                 if let Some(ltk) = parse_smp_encryption_info(pdu) {
                     self.ltk_hex = Some(ltk);
-                    return self.maybe_complete_bond();
+                    return self.maybe_complete_bond(false);
                 }
                 SmpAction::None
             }
@@ -529,7 +559,21 @@ impl SmpJustWorksInitiator {
                 if let Some((ediv, rand_hex)) = parse_smp_master_ident(pdu) {
                     self.ediv = Some(ediv);
                     self.rand_hex = Some(rand_hex);
-                    return self.maybe_complete_bond();
+                    return self.maybe_complete_bond(false);
+                }
+                SmpAction::None
+            }
+            SMP_OP_IDENT_INFO if matches!(self.phase, SmpPhase::Encrypted | SmpPhase::Bonded) => {
+                if pdu.len() >= 17 {
+                    self.resp_got_irk = true;
+                    return self.maybe_complete_bond(false);
+                }
+                SmpAction::None
+            }
+            SMP_OP_IDENT_ADDR_INFO if matches!(self.phase, SmpPhase::Encrypted | SmpPhase::Bonded) => {
+                if pdu.len() >= 8 {
+                    self.resp_got_id_addr = true;
+                    return self.maybe_complete_bond(false);
                 }
                 SmpAction::None
             }
@@ -555,7 +599,67 @@ impl SmpJustWorksInitiator {
         SmpAction::Failed(code)
     }
 
-    fn maybe_complete_bond(&mut self) -> SmpAction {
+    /// Build the initiator's Phase 3 key-distribution PDUs agreed in `pres[5]` (at most once).
+    /// Must be transmitted AFTER the responder has finished distributing its keys (Core Spec
+    /// Vol 3 Part H §3.6.1).
+    pub fn take_initiator_key_pdus(&mut self) -> Vec<Vec<u8>> {
+        if self.init_keys_sent || !matches!(self.phase, SmpPhase::Encrypted | SmpPhase::Bonded) {
+            return Vec::new();
+        }
+        self.init_keys_sent = true;
+        let mut pdus = Vec::new();
+        // Derive deterministic, non-zero local key material from mrand + local BD_ADDR via AES-128.
+        let mut seed_enc = [0x4Bu8; 16];
+        seed_enc[..6].copy_from_slice(&self.ia_le);
+        let mut seed_id = [0x92u8; 16];
+        seed_id[..6].copy_from_slice(&self.ia_le);
+        let mut seed_mid = [0xC5u8; 16];
+        seed_mid[..6].copy_from_slice(&self.ia_le);
+        if (self.init_key_dist & SMP_KEY_DIST_ENC) != 0 {
+            let local_ltk = smp_aes_le(&self.mrand_le, &seed_enc);
+            let mid_raw = smp_aes_le(&self.mrand_le, &seed_mid);
+            let mut enc_pdu = Vec::with_capacity(17);
+            enc_pdu.push(SMP_OP_ENCRYPTION_INFO);
+            enc_pdu.extend_from_slice(&local_ltk);
+            pdus.push(enc_pdu);
+
+            let mut mid_pdu = Vec::with_capacity(11);
+            mid_pdu.push(SMP_OP_MASTER_IDENT);
+            mid_pdu.extend_from_slice(&mid_raw[0..2]); // EDIV
+            mid_pdu.extend_from_slice(&mid_raw[2..10]); // Rand
+            pdus.push(mid_pdu);
+        }
+        if (self.init_key_dist & SMP_KEY_DIST_ID) != 0 {
+            let local_irk = smp_aes_le(&self.mrand_le, &seed_id);
+            let mut irk_pdu = Vec::with_capacity(17);
+            irk_pdu.push(SMP_OP_IDENT_INFO);
+            irk_pdu.extend_from_slice(&local_irk);
+            pdus.push(irk_pdu);
+
+            let mut addr_pdu = Vec::with_capacity(8);
+            addr_pdu.push(SMP_OP_IDENT_ADDR_INFO);
+            addr_pdu.push(self.iat & 0x01);
+            addr_pdu.extend_from_slice(&self.ia_le);
+            pdus.push(addr_pdu);
+        }
+        pdus
+    }
+
+    /// Called if the responder stopped sending optional Phase 3 keys (e.g. advertised IdKey but
+    /// only transmitted EncKey) after the post-encryption grace window.
+    pub fn finish_phase3_timeout(&mut self) -> SmpAction {
+        self.maybe_complete_bond(true)
+    }
+
+    fn maybe_complete_bond(&mut self, force: bool) -> SmpAction {
+        let want_enc = (self.resp_key_dist & SMP_KEY_DIST_ENC) != 0;
+        let want_id = (self.resp_key_dist & SMP_KEY_DIST_ID) != 0;
+        let got_enc = self.ltk_hex.is_some() && self.ediv.is_some() && self.rand_hex.is_some();
+        let got_id = self.resp_got_irk && self.resp_got_id_addr;
+        let resp_done = (!want_enc || got_enc) && (!want_id || got_id);
+        if !force && !resp_done {
+            return SmpAction::None;
+        }
         if let (Some(ltk_hex), Some(ediv), Some(rand_hex)) =
             (self.ltk_hex.clone(), self.ediv, self.rand_hex.clone())
         {

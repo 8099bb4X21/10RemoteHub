@@ -78,11 +78,21 @@ pub fn win_media_vk(op: &str) -> Option<u16> {
 mod native {
     use super::*;
     use std::mem::size_of;
+    use std::sync::Mutex;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::time::{Duration, Instant};
+
+    /// Tracks whether `Alt` is held via `send_keys` (e.g. App Switcher) so `tap_keys(["tab"])`
+    /// honours the v0.3.2 `Alt down -> 70ms settle -> Tab down -> 25ms hold -> Tab up` timing
+    /// instead of firing a 0-ms single-batch SendInput that Windows 10/11 frequently drops.
+    static ALT_HELD: AtomicBool = AtomicBool::new(false);
+    static LAST_ALT_DOWN: Mutex<Option<Instant>> = Mutex::new(None);
     use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
         INPUT, INPUT_0, INPUT_KEYBOARD, INPUT_MOUSE, KEYBDINPUT, KEYEVENTF_EXTENDEDKEY,
         KEYEVENTF_KEYUP, KEYEVENTF_UNICODE, MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP,
-        MOUSEEVENTF_MIDDLEDOWN, MOUSEEVENTF_MIDDLEUP, MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP,
-        MAPVK_VK_TO_VSC, MOUSEEVENTF_WHEEL, MOUSEINPUT, MapVirtualKeyW, SendInput,
+        MOUSEEVENTF_MIDDLEDOWN, MOUSEEVENTF_MIDDLEUP, MOUSEEVENTF_MOVE, MOUSEEVENTF_RIGHTDOWN,
+        MOUSEEVENTF_RIGHTUP, MAPVK_VK_TO_VSC, MOUSEEVENTF_WHEEL, MOUSEINPUT, MapVirtualKeyW,
+        SendInput,
     };
 
     fn send_inputs(inputs: &[INPUT]) -> Result<(), String> {
@@ -127,19 +137,52 @@ mod native {
         } else {
             keys.iter().rev().collect()
         };
+        let touches_alt = ordered.iter().any(|k| matches!(k.as_str(), "alt" | "ralt"));
         for k in ordered {
             let (vk, ext) = win_vk_code(k).ok_or_else(|| format!("Windows 不支持此按键：{k}"))?;
             batch.push(key_input(vk, ext, down));
         }
-        send_inputs(&batch)
+        send_inputs(&batch)?;
+        if touches_alt {
+            ALT_HELD.store(down, Ordering::SeqCst);
+            if down {
+                if let Ok(mut guard) = LAST_ALT_DOWN.lock() {
+                    *guard = Some(Instant::now());
+                }
+            }
+        }
+        Ok(())
     }
 
     pub fn tap_keys(keys: &[String]) -> Result<(), String> {
-        let mut batch = Vec::with_capacity(keys.len() * 2);
         let mut parsed = Vec::with_capacity(keys.len());
         for k in keys {
             parsed.push(win_vk_code(k).ok_or_else(|| format!("Windows 不支持此按键：{k}"))?);
         }
+        if ALT_HELD.load(Ordering::SeqCst) {
+            if let Ok(guard) = LAST_ALT_DOWN.lock() {
+                if let Some(at) = *guard {
+                    let elapsed = at.elapsed();
+                    let min_gap = Duration::from_millis(70);
+                    if elapsed < min_gap {
+                        std::thread::sleep(min_gap - elapsed);
+                    }
+                }
+            }
+            let downs: Vec<INPUT> = parsed
+                .iter()
+                .map(|&(vk, ext)| key_input(vk, ext, true))
+                .collect();
+            let ups: Vec<INPUT> = parsed
+                .iter()
+                .rev()
+                .map(|&(vk, ext)| key_input(vk, ext, false))
+                .collect();
+            send_inputs(&downs)?;
+            std::thread::sleep(Duration::from_millis(25));
+            return send_inputs(&ups);
+        }
+        let mut batch = Vec::with_capacity(keys.len() * 2);
         for &(vk, ext) in &parsed {
             batch.push(key_input(vk, ext, true));
         }
@@ -204,6 +247,26 @@ mod native {
             mouse_button(MouseAction::Left, false)?;
         }
         Ok(())
+    }
+
+    pub fn move_mouse_delta(dx: i32, dy: i32) -> Result<(), String> {
+        if dx == 0 && dy == 0 {
+            return Ok(());
+        }
+        let input = INPUT {
+            r#type: INPUT_MOUSE,
+            Anonymous: INPUT_0 {
+                mi: MOUSEINPUT {
+                    dx,
+                    dy,
+                    mouseData: 0,
+                    dwFlags: MOUSEEVENTF_MOVE,
+                    time: 0,
+                    dwExtraInfo: 0,
+                },
+            },
+        };
+        send_inputs(&[input])
     }
 
     /// Put `text` on the clipboard as `CF_UNICODETEXT`.
@@ -366,6 +429,18 @@ pub fn win_mouse_double_click() -> Result<(), String> {
     }
     #[cfg(not(target_os = "windows"))]
     {
+        Err("仅支持 Windows".to_string())
+    }
+}
+
+pub fn win_move_mouse_delta(dx: i32, dy: i32) -> Result<(), String> {
+    #[cfg(target_os = "windows")]
+    {
+        native::move_mouse_delta(dx, dy)
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = (dx, dy);
         Err("仅支持 Windows".to_string())
     }
 }

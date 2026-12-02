@@ -3,8 +3,8 @@
 use crate::win_audio::WinAudioBridge;
 use crate::win_hid_live::enumerate_win_hid_devices;
 use crate::win_keys::{
-    win_mouse_button, win_mouse_double_click, win_scroll, win_send_keys, win_send_media,
-    win_tap_keys, win_type_text,
+    win_mouse_button, win_mouse_double_click, win_move_mouse_delta, win_scroll, win_send_keys,
+    win_send_media, win_tap_keys, win_type_text,
 };
 use crate::win_uia::{
     win_focus_chat_input, win_list_app_menus, win_list_running_apps, win_pick_path_dialog,
@@ -114,6 +114,29 @@ mod native {
             return None;
         }
         exe_name_for_pid(pid).map(|name| format!("exe:{name}"))
+    }
+
+    /// True when the native Windows Alt+Tab switcher window currently holds foreground focus
+    /// (mirrors v0.3.2 `app_switcher.py::win_switcher_open`).
+    pub fn is_win_switcher_open() -> bool {
+        let hwnd = unsafe { GetForegroundWindow() };
+        if hwnd.is_null() {
+            return false;
+        }
+        let mut buf = [0u16; 128];
+        let n = unsafe { GetClassNameW(hwnd, buf.as_mut_ptr(), buf.len() as i32) };
+        if n <= 0 {
+            return false;
+        }
+        let len = (n as usize).min(buf.len());
+        let class = String::from_utf16_lossy(&buf[..len]);
+        matches!(
+            class.as_str(),
+            "XamlExplorerHostIslandWindow"
+                | "MultitaskingViewFrame"
+                | "TaskSwitcherWnd"
+                | "ForegroundStaging"
+        )
     }
 
     fn exe_name_for_pid(pid: u32) -> Option<String> {
@@ -1486,6 +1509,10 @@ impl PlatformBackend for WinPlatformBackend {
         win_mouse_double_click()
     }
 
+    fn move_mouse_delta(&self, dx: i32, dy: i32) -> Result<(), String> {
+        win_move_mouse_delta(dx, dy)
+    }
+
     fn type_text(&self, text: &str, enter: bool) -> Result<(), String> {
         win_type_text(text, enter)
     }
@@ -1664,6 +1691,13 @@ impl PlatformBackend for WinPlatformBackend {
     fn foreground_app_id(&self) -> Option<String> {
         #[cfg(target_os = "windows")]
         return native::foreground_exe_id();
+        #[cfg(not(target_os = "windows"))]
+        None
+    }
+
+    fn is_app_switcher_open(&self) -> Option<bool> {
+        #[cfg(target_os = "windows")]
+        return Some(native::is_win_switcher_open());
         #[cfg(not(target_os = "windows"))]
         None
     }

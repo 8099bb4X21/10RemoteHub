@@ -276,6 +276,15 @@ fn evidence(case: &Case, slot: GestureSlot, driver: &mut Drive<'_>) -> Vec<Strin
             format!("mouse:{target:?}:true"),
             format!("mouse:{target:?}:false"),
         ],
+        Action::MouseMove { .. } => {
+            assert!(matches!(
+                driver.eng.hud_snapshot(),
+                HudSnapshot::MouseMove { .. }
+            ));
+            driver.tap("back", 2050);
+            assert_eq!(driver.eng.hud_snapshot(), HudSnapshot::Hidden);
+            vec![]
+        }
         Action::MacShortcut { target } => vec![format!("mac:{target}")],
         Action::RepeatSingle => vec!["text:REPEAT:false".into(); 3],
     }

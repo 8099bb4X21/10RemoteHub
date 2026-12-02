@@ -258,6 +258,14 @@ export type HudSnapshot =
     }
   | { kind: "app_switcher" }
   | { kind: "voice_status"; label: string; remote_mic: boolean; level: number }
+  | {
+      kind: "mouse_move";
+      active_dir?: string;
+      left_held?: boolean;
+      opener_label?: string;
+      ok_label?: string;
+      back_label?: string;
+    }
   | { kind: "toast"; message: string; is_error: boolean };
 
 export interface ImportSummaryData {

@@ -392,6 +392,51 @@ pub struct NineKeySpec {
     pub bindings: BTreeMap<String, String>,
 }
 
+/// Required control slots for Mouse Move Mode (`up`, `down`, `left`, `right`, `ok`).
+pub const MOUSE_MOVE_REQUIRED_SLOTS: &[&str] = &["up", "down", "left", "right", "ok"];
+/// All valid slots for Mouse Move Mode (5 required controls + optional `back` exit key).
+pub const MOUSE_MOVE_ALL_SLOTS: &[&str] = &["up", "down", "left", "right", "ok", "back"];
+
+/// Key bindings for Mouse Move Mode (`slot` -> `button.id`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct MouseMoveSpec {
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub bindings: BTreeMap<String, String>,
+}
+
+pub fn validate_mouse_move_bindings(
+    bindings: &BTreeMap<String, String>,
+    opener_id: Option<&str>,
+) -> Result<(), ModelError> {
+    let mut used_ids = BTreeSet::new();
+    for (slot, btn_id) in bindings {
+        if !MOUSE_MOVE_ALL_SLOTS.contains(&slot.as_str()) {
+            return Err(ModelError::Validation(format!(
+                "鼠标移动模式键位名称无效：{slot}"
+            )));
+        }
+        let id = btn_id.trim();
+        if id.is_empty() || id.len() > 120 || id.contains('\0') {
+            return Err(ModelError::Validation(
+                "鼠标移动模式绑定的按键标识无效".to_string(),
+            ));
+        }
+        if !used_ids.insert(id) {
+            return Err(ModelError::Validation(
+                "鼠标移动模式的同一颗按键不能重复绑定多个控制位".to_string(),
+            ));
+        }
+        if let Some(oid) = opener_id {
+            if MOUSE_MOVE_REQUIRED_SLOTS.contains(&slot.as_str()) && id == oid {
+                return Err(ModelError::Validation(
+                    "打开鼠标移动模式的按键不能同时作为方向键或确定键，否则无法退出".to_string(),
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct GridCell {
     #[serde(default)]
@@ -410,6 +455,7 @@ impl GridCell {
             Action::Grid { .. }
                 | Action::CheatSheet
                 | Action::NineKey { .. }
+                | Action::MouseMove { .. }
                 | Action::Hold { .. }
                 | Action::Voice
                 | Action::RepeatSingle
@@ -445,6 +491,7 @@ impl MacroStep {
                 | Action::Grid { .. }
                 | Action::CheatSheet
                 | Action::NineKey { .. }
+                | Action::MouseMove { .. }
                 | Action::Hold { .. }
                 | Action::Voice
                 | Action::CycleProfile
@@ -522,6 +569,10 @@ pub enum Action {
     Mouse {
         target: MouseAction,
     },
+    /// Toggle keyboard/D-pad mouse cursor movement mode (`up`/`down`/`left`/`right`/`ok`, optional `back`).
+    MouseMove {
+        spec: MouseMoveSpec,
+    },
     MacShortcut {
         target: String,
     },
@@ -551,6 +602,7 @@ impl Action {
             Self::UiElement { .. } => "ui_element",
             Self::AppMenu { .. } => "app_menu",
             Self::Mouse { .. } => "mouse",
+            Self::MouseMove { .. } => "mouse_move",
             Self::MacShortcut { .. } => "mac_shortcut",
             Self::RepeatSingle => "repeat_single",
         }
@@ -697,6 +749,7 @@ impl Action {
                 Ok(())
             }
             Self::Mouse { .. } => Ok(()),
+            Self::MouseMove { spec } => validate_mouse_move_bindings(&spec.bindings, None),
             Self::MacShortcut { target } => {
                 if target.trim().is_empty()
                     || target.chars().count() > MAX_SHORTCUT_NAME_LENGTH
@@ -794,6 +847,11 @@ impl Serialize for Action {
                     map.insert("spec".into(), serde_json::to_value(spec).unwrap());
                 }
             }
+            Self::MouseMove { spec } => {
+                if !spec.bindings.is_empty() {
+                    map.insert("spec".into(), serde_json::to_value(spec).unwrap());
+                }
+            }
             Self::Macro { target, steps } => {
                 if !target.is_empty() {
                     map.insert("target".into(), Value::String(target.clone()));
@@ -830,8 +888,10 @@ impl<'de> Deserialize<'de> for Action {
         if raw.enter && raw.kind != "text" {
             return Err(err("只有输入文本支持自动回车"));
         }
-        if !matches!(raw.kind.as_str(), "ui_element" | "app_menu" | "nine_key")
-            && !spec_is_empty(&raw.spec)
+        if !matches!(
+            raw.kind.as_str(),
+            "ui_element" | "app_menu" | "nine_key" | "mouse_move"
+        ) && !spec_is_empty(&raw.spec)
         {
             return Err(err("当前动作类型包含多余配置"));
         }
@@ -894,6 +954,21 @@ impl<'de> Deserialize<'de> for Action {
                     serde_json::from_value(raw.spec).map_err(serde::de::Error::custom)?
                 };
                 Ok(Self::NineKey { spec })
+            }
+            "mouse_move" => {
+                if !raw.keys.is_empty()
+                    || !raw.target.is_empty()
+                    || !raw.application.is_empty()
+                    || !raw.text.is_empty()
+                {
+                    return Err(err("鼠标移动模式动作包含多余字段"));
+                }
+                let spec: MouseMoveSpec = if spec_is_empty(&raw.spec) {
+                    MouseMoveSpec::default()
+                } else {
+                    serde_json::from_value(raw.spec).map_err(serde::de::Error::custom)?
+                };
+                Ok(Self::MouseMove { spec })
             }
             "cheat_sheet" => Ok(Self::CheatSheet),
             "macro" => {
@@ -1710,6 +1785,11 @@ impl Profile {
             b.action.validate(platform)?;
             b.double_action.validate(platform)?;
             b.long_action.validate(platform)?;
+            for act in [&b.action, &b.double_action, &b.long_action] {
+                if let Action::MouseMove { spec } = act {
+                    validate_mouse_move_bindings(&spec.bindings, Some(&b.id))?;
+                }
+            }
             if matches!(b.action, Action::RepeatSingle)
                 || matches!(b.double_action, Action::RepeatSingle)
             {
@@ -1768,6 +1848,9 @@ impl Profile {
                 }
                 for (slot, action) in gestures {
                     action.validate(platform)?;
+                    if let Action::MouseMove { spec } = action {
+                        validate_mouse_move_bindings(&spec.bindings, Some(&btn.id))?;
+                    }
                     if matches!(action, Action::RepeatSingle) && *slot != GestureSlot::Long {
                         return Err(ModelError::Validation(
                             "「连发单击动作」只能用于长按手势".to_string(),

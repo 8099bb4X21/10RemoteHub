@@ -5,6 +5,7 @@ import { RemoteCanvas, resolveProfilePhotoSrc } from "./RemoteCanvas";
 
 type NineKeyHud = Extract<HudSnapshot, { kind: "nine_key" }>;
 type CheatSheetHud = Extract<HudSnapshot, { kind: "cheat_sheet" }>;
+type MouseMoveHud = Extract<HudSnapshot, { kind: "mouse_move" }>;
 
 /** v0.3.1 `nine_key.KEY_LABELS` keypad, laid out 1–9 then 标点 / 0 / 切换. */
 const KEYPAD: { digit: string; letters: string }[] = [
@@ -183,6 +184,48 @@ function CheatSheetCard({
   );
 }
 
+function MouseMoveCard({ hud }: { hud: MouseMoveHud }) {
+  const dir = hud.active_dir ?? "";
+  const up = dir.includes("up");
+  const down = dir.includes("down");
+  const left = dir.includes("left");
+  const right = dir.includes("right");
+  const dragging = Boolean(hud.left_held);
+  const okName = (hud.ok_label || "确定").slice(0, 6);
+  const openerName = (hud.opener_label || "触发键").slice(0, 8);
+  const backName = (hud.back_label || "").slice(0, 6);
+  const exitText = backName ? `再按「${openerName}」或「${backName}」退出` : `再按「${openerName}」退出`;
+
+  return (
+    <div className={`hud-card hud-mousemove-card ${dragging ? "is-dragging" : ""}`} role="status" aria-live="polite">
+      <div className="hud-mousemove-dpad" aria-hidden="true">
+        <span />
+        <span className={`hud-mm-key ${up ? "is-lit" : ""}`}>↑</span>
+        <span />
+        <span className={`hud-mm-key ${left ? "is-lit" : ""}`}>←</span>
+        <span className={`hud-mm-key is-ok ${dragging ? "is-drag" : ""}`}>●</span>
+        <span className={`hud-mm-key ${right ? "is-lit" : ""}`}>→</span>
+        <span />
+        <span className={`hud-mm-key ${down ? "is-lit" : ""}`}>↓</span>
+        <span />
+      </div>
+      <div className="hud-mousemove-main">
+        <div className="hud-mousemove-head">
+          <span className={`hud-mousemove-dot ${dragging ? "is-drag" : ""}`} />
+          <strong className="hud-title">鼠标移动模式</strong>
+          <span className={`hud-mode-pill ${dragging ? "is-drag" : ""}`}>
+            {dragging ? "拖拽中" : dir ? "移动中" : "已开启"}
+          </span>
+        </div>
+        <div className="hud-mousemove-hint">
+          方向键移动（长按加速） · {okName}左击 / 长按拖拽 / 连按双击
+        </div>
+        <div className="hud-mousemove-exit">{exitText}</div>
+      </div>
+    </div>
+  );
+}
+
 export function HudOverlay({
   hud,
   compact = false,
@@ -250,6 +293,8 @@ export function HudOverlay({
           )}
         </div>
       )}
+
+      {hud.kind === "mouse_move" && <MouseMoveCard hud={hud} />}
 
       {hud.kind === "toast" && (
         <div className={`hud-card hud-toast-card ${hud.is_error ? "is-error" : ""}`}>

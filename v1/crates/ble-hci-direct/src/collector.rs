@@ -15,8 +15,9 @@ use crate::hci_proto::{
     L2CAP_CID_LE_SIGNALING, att_reply_for_peer, is_peer_originated_att, le_signal_reply,
     remote_conn_param_reply,
     ATT_ERR_INSUFFICIENT_AUTH, ATT_ERR_INSUFFICIENT_ENC, ATT_ERR_INSUFFICIENT_ENC_KEY_SIZE,
-    ATT_OP_HANDLE_VALUE_NTF, ATT_OP_READ_BY_GROUP_TYPE_REQ, ATT_OP_READ_BY_TYPE_REQ,
-    ATT_OP_READ_REQ, ATT_OP_WRITE_REQ, BleBondRecord, BleBondStore, GattLayout,
+    ATT_OP_EXCHANGE_MTU_REQ, ATT_OP_HANDLE_VALUE_NTF, ATT_OP_READ_BY_GROUP_TYPE_REQ,
+    ATT_OP_READ_BY_TYPE_REQ, ATT_OP_READ_REQ, ATT_OP_WRITE_REQ, BleBondRecord, BleBondStore,
+    GattLayout, LOCAL_ATT_MTU,
     HCI_EVT_ENCRYPTION_CHANGE,
     HCI_OP_LE_CREATE_CONN, HCI_OP_LE_RAND, HCI_OP_LE_SET_SCAN_ENABLE, HCI_OP_LE_SET_SCAN_PARAMS,
     HCI_OP_READ_BD_ADDR, HCI_OP_READ_LOCAL_VERSION, HCI_OP_RESET, HciError, L2CAP_CID_ATT,
@@ -44,7 +45,7 @@ use remotehub_core::source::{ChannelHealth, HealthCode, SourceEvent, SourceStatu
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU16, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::Arc;
 use std::thread::{self, JoinHandle};
@@ -579,6 +580,8 @@ struct UsbHciLink {
     threads: Vec<JoinHandle<()>>,
     local_bd_addr: [u8; 6],
     diag: DiagLog,
+    /// Negotiated ATT MTU for the active connection (starts at 23, raised on Exchange MTU).
+    att_mtu: Arc<AtomicU16>,
     /// Set once a transfer to the dongle hangs: the link is dropped instead of retried, because
     /// every timed-out transfer is aborted by the USB controller, and repeating that against an
     /// unresponsive dongle drove a host controller into errors that ended in a kernel panic.
@@ -835,10 +838,12 @@ impl UsbHciLink {
                 threads.push(h);
             }
         }
+        let att_mtu = Arc::new(AtomicU16::new(23));
         {
             let i_acl = iface.clone();
             let s = Arc::clone(&link_stop);
             let acl_diag = diag.clone();
+            let acl_mtu = Arc::clone(&att_mtu);
             if let Ok(h) = thread::Builder::new()
                 .name("remotehub-hci-acl".into())
                 .spawn(move || {
@@ -875,6 +880,7 @@ impl UsbHciLink {
                                             iface_num: hci_iface_num,
                                             stop: &s,
                                             diag: &acl_diag,
+                                            att_mtu: &acl_mtu,
                                         },
                                     );
                                     let _ = acl_tx.try_send(pdu);
@@ -904,6 +910,7 @@ impl UsbHciLink {
             threads,
             local_bd_addr: [0u8; 6],
             diag,
+            att_mtu,
             wedged: AtomicBool::new(false),
         };
         let _ = (link.ep_evt, link.ep_acl_in);
@@ -1196,6 +1203,10 @@ impl UsbHciLink {
         if let Ok(bd) = self.cmd_complete_bounded(HCI_OP_READ_BD_ADDR, &[], 800, cancel, outer_deadline) {
             if bd.len() >= 7 && bd[0] == 0x00 {
                 self.local_bd_addr.copy_from_slice(&bd[1..7]);
+                self.diag.line(&format!(
+                    "dongle bd_addr={}",
+                    format_bd_addr_le(&self.local_bd_addr)
+                ));
             }
         }
         // Enable standard + LE Meta events (bit 61)
@@ -1331,6 +1342,20 @@ impl UsbHciLink {
             }
             let rem = deadline.saturating_duration_since(Instant::now());
             match self.evt_rx.recv_timeout(rem.min(Duration::from_millis(60))) {
+                Ok(evt) if evt.len() >= 6 && evt[0] == 0x0F => {
+                    // HCI Command Status: check if controller rejected LE_Start_Encryption immediately.
+                    let status = evt[2];
+                    let op = u16::from_le_bytes([evt[4], evt[5]]);
+                    if op == crate::hci_proto::HCI_OP_LE_START_ENCRYPTION && status != 0x00 {
+                        self.diag.line(&format!(
+                            "enc cmd_status h=0x{:04X} status=0x{status:02X}",
+                            conn_handle & 0x0FFF
+                        ));
+                        return Err(format!(
+                            "BLE 链路加密命令被拒绝 (status=0x{status:02X})"
+                        ));
+                    }
+                }
                 Ok(evt) if evt.len() >= 6 && evt[0] == HCI_EVT_ENCRYPTION_CHANGE => {
                     let status = evt[2];
                     let h = u16::from_le_bytes([evt[3], evt[4]]) & 0x0FFF;
@@ -1339,6 +1364,9 @@ impl UsbHciLink {
                         if status == 0x00 && enabled != 0x00 {
                             return Ok(());
                         }
+                        self.diag.line(&format!(
+                            "enc change h=0x{h:04X} status=0x{status:02X} enabled={enabled}"
+                        ));
                         return Err(format!(
                             "BLE 链路加密失败 (status=0x{status:02X}, enabled={enabled})"
                         ));
@@ -1347,6 +1375,10 @@ impl UsbHciLink {
                 Ok(evt) if evt.len() >= 5 && evt[0] == HCI_EVT_DISCONN_COMPLETE => {
                     let h = u16::from_le_bytes([evt[3], evt[4]]) & 0x0FFF;
                     if h == (conn_handle & 0x0FFF) {
+                        let reason = evt.get(5).copied().unwrap_or(0xFF);
+                        self.diag.line(&format!(
+                            "enc disconnect h=0x{h:04X} reason=0x{reason:02X}"
+                        ));
                         return Err(ENCRYPTION_LINK_LOST.to_string());
                     }
                 }
@@ -1382,6 +1414,30 @@ impl UsbHciLink {
         )
     }
 
+    fn send_initiator_smp_keys(
+        &self,
+        conn_handle: u16,
+        smp: &mut SmpJustWorksInitiator,
+        cancel: &AtomicBool,
+        outer_deadline: Option<Instant>,
+    ) -> Result<(), String> {
+        let pdus = smp.take_initiator_key_pdus();
+        if pdus.is_empty() {
+            return Ok(());
+        }
+        let (init_dist, resp_dist) = smp.negotiated_key_dist();
+        self.diag.line(&format!(
+            "smp tx init_keys count={} (init_dist=0x{init_dist:02X} resp_dist=0x{resp_dist:02X})",
+            pdus.len()
+        ));
+        for pdu in pdus {
+            self.send_l2cap_bounded(conn_handle, L2CAP_CID_SMP, &pdu, cancel, outer_deadline)?;
+        }
+        // Brief settle so the remote flushes its NVRAM bond record before GATT traffic begins.
+        thread::sleep(Duration::from_millis(100));
+        Ok(())
+    }
+
     fn process_smp_pdu(
         &self,
         conn_handle: u16,
@@ -1391,6 +1447,35 @@ impl UsbHciLink {
         cancel: &AtomicBool,
         outer_deadline: Option<Instant>,
     ) -> Result<(), String> {
+        if let Some(&op) = pdu.first() {
+            match op {
+                crate::hci_proto::SMP_OP_PAIRING_RSP => {
+                    self.diag.line(&format!("smp rx pairing_rsp {}", hex_prefix(pdu, 7)));
+                }
+                crate::hci_proto::SMP_OP_PAIRING_FAILED => {
+                    let reason = pdu.get(1).copied().unwrap_or(0xFF);
+                    self.diag.line(&format!("smp rx pairing_failed reason=0x{reason:02X}"));
+                }
+                crate::hci_proto::SMP_OP_SECURITY_REQ => {
+                    let auth = pdu.get(1).copied().unwrap_or(0);
+                    self.diag.line(&format!("smp rx security_req auth=0x{auth:02X}"));
+                }
+                crate::hci_proto::SMP_OP_ENCRYPTION_INFO => {
+                    self.diag.line("smp rx enc_info");
+                }
+                crate::hci_proto::SMP_OP_MASTER_IDENT => {
+                    self.diag.line("smp rx master_ident");
+                }
+                crate::hci_proto::SMP_OP_IDENT_INFO => {
+                    self.diag.line("smp rx ident_info");
+                }
+                crate::hci_proto::SMP_OP_IDENT_ADDR_INFO => {
+                    let atype = pdu.get(1).copied().unwrap_or(0xFF);
+                    self.diag.line(&format!("smp rx ident_addr type=0x{atype:02X}"));
+                }
+                _ => {}
+            }
+        }
         match smp.on_smp_pdu(pdu) {
             SmpAction::None => Ok(()),
             SmpAction::SendSmp(resp) => {
@@ -1407,6 +1492,9 @@ impl UsbHciLink {
                     outer_deadline,
                 )?;
                 let _ = smp.on_encryption_change(0x00, 0x01);
+                if smp.negotiated_key_dist().1 == 0 {
+                    self.send_initiator_smp_keys(conn_handle, smp, cancel, outer_deadline)?;
+                }
                 Ok(())
             }
             SmpAction::Encrypted => Ok(()),
@@ -1416,6 +1504,7 @@ impl UsbHciLink {
                 rand_hex,
             } => {
                 *bond_out = Some((ltk_hex, ediv, rand_hex));
+                self.send_initiator_smp_keys(conn_handle, smp, cancel, outer_deadline)?;
                 Ok(())
             }
             SmpAction::Failed(reason) => Err(format!("BLE SMP 配对被拒绝 (reason=0x{reason:02X})")),
@@ -1439,6 +1528,8 @@ impl UsbHciLink {
         }
         if matches!(smp.phase, SmpPhase::Idle | SmpPhase::Failed(_)) {
             let preq = smp.start_pairing();
+            self.diag
+                .line(&format!("smp tx pairing_req {}", hex_prefix(&preq, preq.len())));
             self.send_l2cap_bounded(conn_handle, L2CAP_CID_SMP, &preq, cancel, outer_deadline)?;
         }
         let local_deadline = Instant::now() + Duration::from_millis(timeout_ms);
@@ -1454,9 +1545,19 @@ impl UsbHciLink {
                 return Ok(());
             }
             if smp.phase == SmpPhase::Encrypted {
-                // Allow a short window for responder LTK + Master Ident key distribution after encryption.
+                // Allow a short window for responder LTK + Master Ident (+ optional IRK/Identity Addr)
+                // key distribution after encryption, then finalize Phase 3 and transmit initiator keys.
                 let since = encrypted_at.get_or_insert_with(Instant::now);
-                if since.elapsed() >= Duration::from_millis(400) {
+                if since.elapsed() >= Duration::from_millis(450) {
+                    if let SmpAction::BondReady {
+                        ltk_hex,
+                        ediv,
+                        rand_hex,
+                    } = smp.finish_phase3_timeout()
+                    {
+                        *bond_out = Some((ltk_hex, ediv, rand_hex));
+                    }
+                    self.send_initiator_smp_keys(conn_handle, smp, cancel, outer_deadline)?;
                     return Ok(());
                 }
             }
@@ -1729,6 +1830,11 @@ impl UsbHciLink {
         cancel: &AtomicBool,
         outer_deadline: Option<Instant>,
     ) -> Result<u16, String> {
+        self.att_mtu.store(23, Ordering::Relaxed);
+        // Drain stale HCI events / ACL packets left over from any prior disconnected attempt so
+        // they cannot spoof a disconnect or ATT response on a reused connection handle (0x0010).
+        while self.evt_rx.try_recv().is_ok() {}
+        while self.acl_rx.try_recv().is_ok() {}
         let mut p = Vec::with_capacity(25);
         p.extend_from_slice(&0x0060u16.to_le_bytes()); // scan interval
         p.extend_from_slice(&0x0030u16.to_le_bytes()); // scan window
@@ -1777,9 +1883,11 @@ impl UsbHciLink {
                             self.disconnect_handle(cc.handle);
                             continue;
                         }
-                        // Run encryption + GATT setup at 7.5 ms: a waking remote gives the host only a
-                        // short window; the protocol picks its working interval afterwards.
-                        let _ = self.send_cmd(&encode_conn_update(cc.handle, 6, 6));
+                        // Connection already starts at 7.5–15 ms (min=6, max=12 above). Do NOT fire
+                        // an unawaited LE_Connection_Update right here: starting an LL instant
+                        // procedure collides with `HCI_LE_Start_Encryption` (LL_ENC_REQ) sent right
+                        // after `le_connect` on reconnect! `subscribe_gatt_layout` adjusts the
+                        // working interval cleanly once encryption and GATT setup finish.
                         return Ok(cc.handle);
                     }
                 }
@@ -1856,7 +1964,14 @@ impl UsbHciLink {
         }
         out.extend_from_slice(&rsp[1..]);
         let mut offset = out.len() as u16;
-        while rsp.len() >= 23 && offset < 1024 {
+        // An ATT Read / Read Blob Response only indicates more bytes follow when it completely
+        // fills the negotiated ATT MTU (`mtu` bytes including the 1-byte opcode). Hardcoding 23
+        // caused extra Read Blob requests past EOF when MTU=247 (which made `18D1:9450` 0x011B
+        // return its 214-byte HID Report Map a second time, doubling report bit lengths and
+        // breaking every key report with `ReportTruncated`).
+        while att_read_needs_continuation(rsp.len(), self.att_mtu.load(Ordering::Relaxed))
+            && offset < 1024
+        {
             let blob_req = [
                 ATT_OP_READ_BLOB_REQ,
                 (attr_handle & 0xFF) as u8,
@@ -1888,7 +2003,7 @@ impl UsbHciLink {
             }
             out.extend_from_slice(&brsp[1..]);
             offset = out.len() as u16;
-            if brsp.len() < 23 {
+            if !att_read_needs_continuation(brsp.len(), self.att_mtu.load(Ordering::Relaxed)) {
                 break;
             }
         }
@@ -3113,100 +3228,129 @@ fn run_ble_supervisor(
                     let is_random = address_type.eq_ignore_ascii_case("random");
                     let addr_upper = address.to_ascii_uppercase();
                     let existing_bond = store.bonds.get(&addr_upper).cloned();
-                    let mrand = match l.generate_mrand() {
-                        Ok(m) => m,
-                        Err(e) => {
-                            if l.is_transport_dead() {
-                                link = None;
-                            }
-                            let _ = reply.send(Err(e));
-                            continue;
-                        }
-                    };
-                    let mut smp = SmpJustWorksInitiator::new(
-                        0x00,
-                        l.local_bd_addr,
-                        u8::from(is_random),
-                        addr_le,
-                        mrand,
-                    );
                     let mut repaired_bond: Option<(String, u16, String)> = None;
-                    let ch = match l.le_connect(addr_le, is_random, &cancel, Some(deadline)) {
-                        Ok(c) => c,
-                        Err(e) => {
-                            if l.is_transport_dead() {
-                                link = None;
-                            }
-                            let _ = reply.send(Err(e));
-                            continue;
-                        }
-                    };
-                    // Guard guarantees `ch` is disconnected on EVERY error/cancel path below!
-                    let mut conn_guard = PendingConnGuard::new(l, ch);
-                    let setup_res = (|| -> Result<DiscoveredGatt, String> {
+                    // On explicit user pairing/connect, retry once if a stale bond is rejected
+                    // with HCI 0x06 (PIN/Key Missing — many remotes ignore SMP PairingReq on a
+                    // link that already failed LL_ENC_REQ!) or if the air link fails to sync (0x3E).
+                    let mut skip_saved_enc = false;
+                    let mut final_setup: Result<(u16, SmpJustWorksInitiator, DiscoveredGatt), String> =
+                        Err("连接请求已超时取消".to_string());
+                    for connect_try in 0..3 {
                         if cancel.load(Ordering::Acquire) || Instant::now() >= deadline {
-                            return Err("连接请求已超时取消".to_string());
+                            final_setup = Err("连接请求已超时取消".to_string());
+                            break;
                         }
-                        if let Some(ref b) = existing_bond {
-                            if !b.ltk_hex.is_empty()
-                                && l.start_saved_encryption(
-                                    conn_guard.handle(),
-                                    b,
-                                    &cancel,
-                                    Some(deadline),
-                                )
-                                .is_err()
-                            {
-                                l.run_justworks_pairing(
+                        let mrand = match l.generate_mrand() {
+                            Ok(m) => m,
+                            Err(e) => {
+                                final_setup = Err(e);
+                                break;
+                            }
+                        };
+                        let mut smp = SmpJustWorksInitiator::new(
+                            0x00,
+                            l.local_bd_addr,
+                            u8::from(is_random),
+                            addr_le,
+                            mrand,
+                        );
+                        repaired_bond = None;
+                        let ch = match l.le_connect(addr_le, is_random, &cancel, Some(deadline)) {
+                            Ok(c) => c,
+                            Err(e) => {
+                                final_setup = Err(e);
+                                break;
+                            }
+                        };
+                        let mut conn_guard = PendingConnGuard::new(l, ch);
+                        let mut retry_fresh_link = false;
+                        let setup_res = (|| -> Result<DiscoveredGatt, String> {
+                            if cancel.load(Ordering::Acquire) || Instant::now() >= deadline {
+                                return Err("连接请求已超时取消".to_string());
+                            }
+                            let use_saved = !skip_saved_enc
+                                && existing_bond.as_ref().is_some_and(|b| !b.ltk_hex.is_empty());
+                            if use_saved {
+                                if let Some(ref b) = existing_bond {
+                                    if let Err(e) = l.start_saved_encryption(
+                                        conn_guard.handle(),
+                                        b,
+                                        &cancel,
+                                        Some(deadline),
+                                    ) {
+                                        l.diag.line(&format!(
+                                            "pairing {address}: saved encryption failed ({e}), retrying on fresh link"
+                                        ));
+                                        if e.contains("status=0x06") {
+                                            skip_saved_enc = true;
+                                        }
+                                        if connect_try < 2
+                                            && (e.contains("status=0x06")
+                                                || e == ENCRYPTION_LINK_LOST)
+                                        {
+                                            retry_fresh_link = true;
+                                        }
+                                        return Err(e);
+                                    }
+                                }
+                            }
+                            // Bond up front like an Android TV host when we hold no valid key yet.
+                            if !use_saved && !matches!(smp.phase, SmpPhase::Encrypted | SmpPhase::Bonded) {
+                                match l.run_justworks_pairing(
                                     conn_guard.handle(),
                                     &mut smp,
                                     &mut repaired_bond,
                                     5000,
                                     &cancel,
                                     Some(deadline),
-                                )?;
+                                ) {
+                                    Ok(()) => l.diag.line(&format!(
+                                        "pairing {address}: bonded up front (key stored: {})",
+                                        repaired_bond.is_some()
+                                    )),
+                                    Err(e) => {
+                                        if connect_try < 2 && e == ENCRYPTION_LINK_LOST {
+                                            retry_fresh_link = true;
+                                            return Err(e);
+                                        }
+                                        l.diag.line(&format!(
+                                            "pairing {address}: up-front bonding failed, continuing unencrypted: {e}"
+                                        ));
+                                    }
+                                }
                             }
-                        }
-                        // Bond up front like an Android TV host when we hold no key yet. Some HID
-                        // remotes (0416:0300 firmware CMIOT0B_B304) let us read every attribute
-                        // unencrypted, so no read ever asks for pairing, yet they send no key
-                        // reports and drop the link after ~4 s (0x13) unless the host pairs.
-                        // Remotes that refuse pairing keep working unencrypted.
-                        let holds_key = existing_bond.as_ref().is_some_and(|b| !b.ltk_hex.is_empty());
-                        if !holds_key && !matches!(smp.phase, SmpPhase::Encrypted | SmpPhase::Bonded) {
-                            match l.run_justworks_pairing(
+                            if cancel.load(Ordering::Acquire) || Instant::now() >= deadline {
+                                return Err("连接请求已超时取消".to_string());
+                            }
+                            discover_hid_and_voice_gatt(
+                                l,
                                 conn_guard.handle(),
                                 &mut smp,
-                                &mut repaired_bond,
-                                5000,
                                 &cancel,
                                 Some(deadline),
-                            ) {
-                                Ok(()) => l.diag.line(&format!(
-                                    "pairing {address}: bonded up front (key stored: {})",
-                                    repaired_bond.is_some()
-                                )),
-                                Err(e) => l.diag.line(&format!(
-                                    "pairing {address}: up-front bonding failed, continuing unencrypted: {e}"
-                                )),
+                                None,
+                            )
+                        })();
+                        match setup_res {
+                            Ok(g) => {
+                                let live_h = conn_guard.disarm();
+                                final_setup = Ok((live_h, smp, g));
+                                break;
+                            }
+                            Err(e) => {
+                                drop(conn_guard);
+                                if retry_fresh_link && Instant::now() < deadline {
+                                    thread::sleep(Duration::from_millis(160));
+                                    continue;
+                                }
+                                final_setup = Err(e);
+                                break;
                             }
                         }
-                        if cancel.load(Ordering::Acquire) || Instant::now() >= deadline {
-                            return Err("连接请求已超时取消".to_string());
-                        }
-                        discover_hid_and_voice_gatt(
-                            l,
-                            conn_guard.handle(),
-                            &mut smp,
-                            &cancel,
-                            Some(deadline),
-                            None,
-                        )
-                    })();
-                    let gatt = match setup_res {
-                        Ok(g) => g,
+                    }
+                    let (ch, smp, gatt) = match final_setup {
+                        Ok(tuple) => tuple,
                         Err(e) => {
-                            drop(conn_guard);
                             if l.is_transport_dead() {
                                 link = None;
                             }
@@ -3214,6 +3358,7 @@ fn run_ble_supervisor(
                             continue;
                         }
                     };
+                    let mut conn_guard = PendingConnGuard::new(l, ch);
                     if cancel.load(Ordering::Acquire) || Instant::now() >= deadline {
                         drop(conn_guard);
                         let _ = reply.send(Err("连接请求已超时取消".to_string()));
@@ -3890,27 +4035,55 @@ fn run_ble_supervisor(
                                 }
                                 continue;
                             };
-                            let mut conn_guard = PendingConnGuard::new(l, ch);
+                            let mut conn_guard = Some(PendingConnGuard::new(l, ch));
                             let gatt_res = (|| -> Result<DiscoveredGatt, String> {
                                 let saved = if rec.ltk_hex.is_empty() {
                                     Ok(())
                                 } else {
                                     l.start_saved_encryption(
-                                        conn_guard.handle(),
+                                        conn_guard.as_ref().unwrap().handle(),
                                         &rec,
                                         &no_cancel,
                                         Some(auto_deadline),
                                     )
                                 };
                                 if let Err(e) = saved {
-                                    // Pair again only when the remote refused the saved key; when
-                                    // it did not answer, reconnect instead (2026-11-30: a switch
-                                    // back to 2717:32B8 lost 5 s in a pairing that timed out).
-                                    if e == ENCRYPTION_NO_ANSWER || e == ENCRYPTION_LINK_LOST {
+                                    l.diag.line(&format!(
+                                        "auto-reconnect {} saved encryption failed: {e}",
+                                        rec.address
+                                    ));
+                                    // Pair again ONLY when the remote explicitly refused the saved
+                                    // key (HCI status 0x06 = PIN or Key Missing); transient link
+                                    // drops, timeouts, or LL collisions retry the connection right away.
+                                    if !e.contains("status=0x06") {
                                         return Err(e);
                                     }
+                                    // Drop the link that just failed LL_ENC_REQ(0x06) and open a
+                                    // fresh LE connection before running SMP Pairing Request;
+                                    // remotes like Chromecast (18D1:9450) ignore SMP on a link
+                                    // whose encryption already failed with 0x06.
+                                    drop(conn_guard.take());
+                                    std::thread::sleep(Duration::from_millis(160));
+                                    let fresh_ch = l
+                                        .le_connect(
+                                            addr_le,
+                                            is_random,
+                                            &no_cancel,
+                                            Some(auto_deadline),
+                                        )
+                                        .map_err(|err| err.to_string())?;
+                                    conn_guard = Some(PendingConnGuard::new(l, fresh_ch));
+                                    let fresh_mrand =
+                                        l.generate_mrand().map_err(|err| err.to_string())?;
+                                    smp = SmpJustWorksInitiator::new(
+                                        0x00,
+                                        l.local_bd_addr,
+                                        u8::from(is_random),
+                                        addr_le,
+                                        fresh_mrand,
+                                    );
                                     l.run_justworks_pairing(
-                                        conn_guard.handle(),
+                                        conn_guard.as_ref().unwrap().handle(),
                                         &mut smp,
                                         &mut repaired_bond,
                                         5000,
@@ -3920,7 +4093,7 @@ fn run_ble_supervisor(
                                 }
                                 discover_hid_and_voice_gatt(
                                     l,
-                                    conn_guard.handle(),
+                                    conn_guard.as_ref().unwrap().handle(),
                                     &mut smp,
                                     &no_cancel,
                                     Some(auto_deadline),
@@ -3937,6 +4110,9 @@ fn run_ble_supervisor(
                                 last_auto_try = Instant::now() - AUTO_RECONNECT_TRY + Duration::from_millis(500);
                             }
                             if let Ok(gatt) = gatt_res {
+                                let Some(mut conn_guard) = conn_guard.take() else {
+                                    continue;
+                                };
                                 let (_, pnp_vid, pnp_pid, _) = parse_pnp_id(&gatt.pnp_raw);
                                 let (vid, pid) = if pnp_vid != 0 || pnp_pid != 0 {
                                     (pnp_vid, pnp_pid)
@@ -4173,6 +4349,7 @@ struct PeerReplyPath<'a> {
     iface_num: u8,
     stop: &'a AtomicBool,
     diag: &'a DiagLog,
+    att_mtu: &'a AtomicU16,
 }
 
 /// Send one HCI command from a reader thread (bounded to 1 s).
@@ -4232,6 +4409,11 @@ fn answer_peer_acl(acl: &[u8], path: &PeerReplyPath<'_>) {
         }
         if let Some(reply) = att_reply_for_peer(pdu) {
             let sent = reply_l2cap(path, handle, L2CAP_CID_ATT, &reply);
+            if sent && op == ATT_OP_EXCHANGE_MTU_REQ && pdu.len() >= 3 {
+                let peer_mtu = u16::from_le_bytes([pdu[1], pdu[2]]);
+                path.att_mtu
+                    .store(negotiate_att_mtu(peer_mtu), Ordering::Relaxed);
+            }
             path.diag.line(&format!(
                 "peer att 0x{op:02X} {} answered 0x{:02X} (sent={sent})",
                 hex_prefix(pdu, 12),
@@ -4321,6 +4503,35 @@ mod dongle_backoff_tests {
         assert!((290..=300).contains(&left), "{left}");
         clear_dongle_backoff();
         assert_eq!(dongle_backoff_remaining(), None, "a good reset clears the back-off");
+    }
+}
+
+fn negotiate_att_mtu(peer_mtu: u16) -> u16 {
+    peer_mtu.min(LOCAL_ATT_MTU).max(23)
+}
+
+fn att_read_needs_continuation(rsp_len: usize, negotiated_mtu: u16) -> bool {
+    rsp_len >= usize::from(negotiated_mtu.max(23))
+}
+
+#[cfg(test)]
+mod att_mtu_tests {
+    use super::*;
+
+    #[test]
+    fn long_read_continuation_uses_negotiated_att_mtu() {
+        assert_eq!(negotiate_att_mtu(16), 23);
+        assert_eq!(negotiate_att_mtu(141), 141);
+        assert_eq!(negotiate_att_mtu(247), 247);
+        assert_eq!(negotiate_att_mtu(517), LOCAL_ATT_MTU);
+
+        // 214-byte Report Map + 1-byte ATT opcode = 215 bytes fits completely inside MTU=247.
+        assert!(!att_read_needs_continuation(215, 247));
+        // Exact MTU-full response (246 payload + 1 opcode = 247) requires Read Blob continuation.
+        assert!(att_read_needs_continuation(247, 247));
+        // Default ATT MTU=23 continues on full 23-byte chunks and stops on short chunks.
+        assert!(att_read_needs_continuation(23, 23));
+        assert!(!att_read_needs_continuation(17, 23));
     }
 }
 

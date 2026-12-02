@@ -208,7 +208,7 @@ export async function fetchDiagnosticsBundle(): Promise<DiagnosticsBundle> {
     return tauriInvoke<DiagnosticsBundle>("get_diagnostics_bundle");
   }
   return {
-    version: "1.0.0-alpha.56",
+    version: "1.0.0-alpha.57",
     platform: "preview",
     source_status: PREVIEW_STATUS,
     recent_events: [],
@@ -746,7 +746,7 @@ export async function exportRemoteBackupJson(remoteId?: string): Promise<string>
     {
       format: "10remotehub.backup.v1",
       schema_version: 2,
-      app_version: "1.0.0-alpha.56",
+      app_version: "1.0.0-alpha.57",
       exported_at: Math.floor(Date.now() / 1000),
       scope: isSingle ? "remote" : "library",
       active: remotes[0]?.id ?? "",

@@ -227,14 +227,23 @@ impl HidReports {
             return Ok(Vec::new());
         };
         let needed_bits = *self.offsets.get(&report).unwrap_or(&0);
-        if data.len() * 8 < needed_bits {
+        let available_bits = data.len() * 8;
+        if needed_bits > 0 && available_bits == 0 {
             return Err(HidError::ReportTruncated);
         }
 
         let mut current: BTreeSet<(u8, String)> = BTreeSet::new();
         for f in report_fields {
             for idx_in_field in 0..f.count {
-                let raw = extract_bits_le(data, f.offset + idx_in_field * f.size, f.size);
+                let bit_offset = f.offset + idx_in_field * f.size;
+                // Some BLE HID remotes (e.g. `18D1:9450` 0x011B Report ID 2: 2-byte Consumer
+                // Control + trailing 1-byte NullState Numeric Key Pad) omit trailing unused bytes
+                // in notifications. Decode every complete field present in `data` instead of
+                // rejecting the whole report.
+                if bit_offset.saturating_add(f.size) > available_bits {
+                    continue;
+                }
+                let raw = extract_bits_le(data, bit_offset, f.size);
                 let index_signed = if f.variable {
                     if raw == 0 {
                         continue;

@@ -181,6 +181,62 @@ pub fn apply_gain_db(pcm_le16: &[u8], gain_db: f32) -> Vec<u8> {
     out
 }
 
+/// Privacy-safe numeric audio summary of one completed remote-mic take (no audio content).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct PcmTakeSummary {
+    pub samples: u64,
+    pub raw_rms: u16,
+    pub raw_dc: i32,
+    pub out_rms: u16,
+    pub out_peak: u16,
+    pub clipped: u64,
+}
+
+#[derive(Default)]
+struct PcmTakeAccumulator {
+    samples: u64,
+    raw_sum: i64,
+    raw_sum_sq: f64,
+    out_sum_sq: f64,
+    out_peak: u16,
+    clipped: u64,
+}
+
+impl PcmTakeAccumulator {
+    fn observe(&mut self, raw_le16: &[u8], out_le16: &[u8]) {
+        for (r, o) in raw_le16.chunks_exact(2).zip(out_le16.chunks_exact(2)) {
+            let rv = i16::from_le_bytes([r[0], r[1]]);
+            let ov = i16::from_le_bytes([o[0], o[1]]);
+            self.samples += 1;
+            self.raw_sum += i64::from(rv);
+            self.raw_sum_sq += f64::from(rv) * f64::from(rv);
+            self.out_sum_sq += f64::from(ov) * f64::from(ov);
+            let abs = ov.unsigned_abs();
+            if abs > self.out_peak {
+                self.out_peak = abs;
+            }
+            if abs >= REMOTE_LIMIT as u16 {
+                self.clipped += 1;
+            }
+        }
+    }
+
+    fn finish(self) -> Option<PcmTakeSummary> {
+        if self.samples == 0 {
+            return None;
+        }
+        let n = self.samples as f64;
+        Some(PcmTakeSummary {
+            samples: self.samples,
+            raw_rms: (self.raw_sum_sq / n).sqrt().round().clamp(0.0, 32768.0) as u16,
+            raw_dc: (self.raw_sum / self.samples as i64) as i32,
+            out_rms: (self.out_sum_sq / n).sqrt().round().clamp(0.0, 32768.0) as u16,
+            out_peak: self.out_peak,
+            clipped: self.clipped,
+        })
+    }
+}
+
 pub struct VoiceSession {
     owner: Option<VoiceOwner>,
     started_at_ms: u64,
@@ -188,6 +244,8 @@ pub struct VoiceSession {
     pending_remote_source: Option<String>,
     suppressed_stale_source: Option<String>,
     recognition_started: bool,
+    /// When set, the recognition trigger hotkey waits for a system default-input switch to settle.
+    pending_trigger_at_ms: Option<u64>,
     active_trigger_keys: Vec<String>,
     active_trigger_mode: TriggerMode,
     active_gain_db: f32,
@@ -199,6 +257,9 @@ pub struct VoiceSession {
     lead_buf: Vec<u8>,
     /// High-pass and limiter state of the current remote-mic take.
     conditioner: RemoteConditioner,
+    /// Read-only PCM level stats for diagnostics (`voice.log`).
+    pcm_stats: PcmTakeAccumulator,
+    last_take_stats: Option<PcmTakeSummary>,
     /// First audio handed to the virtual microphone, and how much has been handed over.
     playback_start_ms: Option<u64>,
     fed_ms: u64,
@@ -221,6 +282,7 @@ impl VoiceSession {
             pending_remote_source: None,
             suppressed_stale_source: None,
             recognition_started: false,
+            pending_trigger_at_ms: None,
             active_trigger_keys: Vec::new(),
             active_trigger_mode: TriggerMode::Hold,
             active_gain_db: 12.0,
@@ -229,10 +291,16 @@ impl VoiceSession {
             awaiting_listener: false,
             lead_buf: Vec::new(),
             conditioner: RemoteConditioner::default(),
+            pcm_stats: PcmTakeAccumulator::default(),
+            last_take_stats: None,
             playback_start_ms: None,
             fed_ms: 0,
             drain_until_ms: None,
         }
+    }
+
+    pub fn last_take_stats(&self) -> Option<PcmTakeSummary> {
+        self.last_take_stats
     }
 
     /// A remote-mic take that ended and is still playing its queued audio.
@@ -271,6 +339,9 @@ impl VoiceSession {
 
     /// Whether the held lead-in may play: its time is up, or the recognizer it waits for records.
     fn lead_due(&self, now_ms: u64, platform: &dyn PlatformBackend) -> bool {
+        if self.pending_trigger_at_ms.is_some() {
+            return false;
+        }
         let Some(until) = self.lead_until_ms else {
             return false;
         };
@@ -285,6 +356,36 @@ impl VoiceSession {
             // The platform lost track: behave as without it.
             None => now_ms >= self.started_at_ms + REMOTE_LEAD_MS,
         }
+    }
+
+    /// Fire a deferred recognition trigger once the post-switch settle window has elapsed.
+    /// Returns `false` if firing failed and the session was stopped.
+    fn fire_pending_trigger(
+        &mut self,
+        now_ms: u64,
+        platform: &dyn PlatformBackend,
+        events: &mut Vec<VoiceEvent>,
+    ) -> bool {
+        if !self.pending_trigger_at_ms.is_some_and(|at| now_ms >= at) {
+            return true;
+        }
+        self.pending_trigger_at_ms = None;
+        let trigger_res = match self.active_trigger_mode {
+            TriggerMode::Hold => platform.send_keys(&self.active_trigger_keys, true),
+            TriggerMode::Toggle => platform.tap_keys(&self.active_trigger_keys),
+            TriggerMode::Manual => Ok(()),
+        };
+        if let Err(err) = trigger_res {
+            self.toggled_on = false;
+            self.stop_session(platform, events);
+            events.push(VoiceEvent::Error {
+                reason: ErrorReason::PermissionMissing,
+                message: format!("无法触发语音输入法快捷键：{err}"),
+            });
+            return false;
+        }
+        self.recognition_started = self.active_trigger_mode != TriggerMode::Manual;
+        true
     }
 
     /// Release the held lead-in once it is due (or right away when `force`).
@@ -317,6 +418,11 @@ impl VoiceSession {
             if self.drain_until_ms.is_none() {
                 self.stop_session(platform, events);
             }
+            return;
+        }
+        if self.pending_trigger_at_ms.is_some() && !self.recognition_started {
+            // Released before the post-switch trigger delay elapsed: stop cleanly without waking the IME.
+            self.stop_session(platform, events);
             return;
         }
         if self.flush_lead(now_ms, true, platform, events).is_err() {
@@ -544,7 +650,11 @@ impl VoiceSession {
         if self.owner != Some(VoiceOwner::RemoteMic) || pcm_16k.is_empty() {
             return (false, events);
         }
+        if !self.fire_pending_trigger(now_ms, platform, &mut events) {
+            return (false, events);
+        }
         let boosted = self.conditioner.process(pcm_16k, self.active_gain_db);
+        self.pcm_stats.observe(pcm_16k, &boosted);
         events.push(VoiceEvent::Level(pcm_level_percent(&boosted)));
         let fed = if self.lead_until_ms.is_some() && !self.lead_due(now_ms, platform) {
             // Lead-in: hold the first syllables until the input method records.
@@ -593,6 +703,9 @@ impl VoiceSession {
     /// Periodic tick enforcing the 60-second maximum recording window.
     pub fn tick(&mut self, now_ms: u64, platform: &dyn PlatformBackend) -> (bool, Vec<VoiceEvent>) {
         let mut events = Vec::new();
+        if !self.fire_pending_trigger(now_ms, platform, &mut events) {
+            return (true, events);
+        }
         if self.flush_lead(now_ms, false, platform, &mut events).is_err() {
             self.stop_session(platform, &mut events);
             return (true, events);
@@ -670,35 +783,49 @@ impl VoiceSession {
         self.active_trigger_mode = cfg.trigger_mode;
         self.active_gain_db = cfg.gain_db;
         self.conditioner = RemoteConditioner::default();
+        self.pcm_stats = PcmTakeAccumulator::default();
+        self.pending_trigger_at_ms = None;
 
-        let trigger_res = match cfg.trigger_mode {
-            TriggerMode::Hold => platform.send_keys(&cfg.trigger_keys, true),
-            TriggerMode::Toggle => platform.tap_keys(&cfg.trigger_keys),
-            TriggerMode::Manual => Ok(()),
+        let trigger_delay = if owner == VoiceOwner::RemoteMic && cfg.trigger_mode != TriggerMode::Manual {
+            platform.audio_post_switch_trigger_delay_ms()
+        } else {
+            0
         };
-        if let Err(err) = trigger_res {
-            let mut msg = format!("无法触发语音输入法快捷键：{err}");
-            if owner == VoiceOwner::RemoteMic {
-                if let Err(restore_err) = platform.audio_stop_checked() {
-                    msg.push_str(&format!("；同时还原默认麦克风失败：{restore_err}"));
+        if trigger_delay > 0 {
+            self.recognition_started = false;
+            self.pending_trigger_at_ms = Some(now_ms + trigger_delay);
+        } else {
+            let trigger_res = match cfg.trigger_mode {
+                TriggerMode::Hold => platform.send_keys(&cfg.trigger_keys, true),
+                TriggerMode::Toggle => platform.tap_keys(&cfg.trigger_keys),
+                TriggerMode::Manual => Ok(()),
+            };
+            if let Err(err) = trigger_res {
+                let mut msg = format!("无法触发语音输入法快捷键：{err}");
+                if owner == VoiceOwner::RemoteMic {
+                    if let Err(restore_err) = platform.audio_stop_checked() {
+                        msg.push_str(&format!("；同时还原默认麦克风失败：{restore_err}"));
+                    }
                 }
+                self.owner = None;
+                return Err((ErrorReason::PermissionMissing, msg));
             }
-            self.owner = None;
-            return Err((ErrorReason::PermissionMissing, msg));
+            self.recognition_started = cfg.trigger_mode != TriggerMode::Manual;
         }
-        self.recognition_started = cfg.trigger_mode != TriggerMode::Manual;
         self.lead_buf.clear();
         self.playback_start_ms = None;
         self.fed_ms = 0;
         self.drain_until_ms = None;
-        let hold = owner == VoiceOwner::RemoteMic && self.recognition_started;
+        let will_recognize = self.recognition_started || self.pending_trigger_at_ms.is_some();
+        let hold = owner == VoiceOwner::RemoteMic && will_recognize;
         self.awaiting_listener = hold && platform.audio_recognizer_listening().is_some();
         let wait = if self.awaiting_listener { REMOTE_LISTEN_WAIT_MS } else { REMOTE_LEAD_MS };
-        self.lead_until_ms = hold.then(|| now_ms + wait);
+        self.lead_until_ms = hold.then(|| now_ms + trigger_delay + wait);
         Ok(())
     }
 
     fn stop_session(&mut self, platform: &dyn PlatformBackend, events: &mut Vec<VoiceEvent>) {
+        self.pending_trigger_at_ms = None;
         self.lead_until_ms = None;
         self.awaiting_listener = false;
         self.lead_buf.clear();
@@ -709,6 +836,7 @@ impl VoiceSession {
             return;
         };
         if owner == VoiceOwner::RemoteMic {
+            self.last_take_stats = std::mem::take(&mut self.pcm_stats).finish();
             if let Err(restore_err) = platform.audio_stop_checked() {
                 events.push(VoiceEvent::Error {
                     reason: ErrorReason::VirtualMicMissing,

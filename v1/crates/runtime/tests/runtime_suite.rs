@@ -25,6 +25,10 @@ struct MockPlatform {
     live_foreground_app: Mutex<Option<String>>,
     /// What `audio_recognizer_listening` reports (`None`: the platform cannot tell).
     recognizer_listening: Mutex<Option<bool>>,
+    /// Simulated post-switch settle delay (ms) before firing recognition trigger key.
+    post_switch_delay_ms: Mutex<u64>,
+    /// Simulated native OS app-switcher probe (`None` = unprobed, `Some(bool)` = Windows probe).
+    app_switcher_open: Mutex<Option<bool>>,
 }
 
 impl MockPlatform {
@@ -62,6 +66,10 @@ impl PlatformBackend for MockPlatform {
     }
     fn mouse_double_click(&self) -> Result<(), String> {
         self.log("mouse:double");
+        Ok(())
+    }
+    fn move_mouse_delta(&self, dx: i32, dy: i32) -> Result<(), String> {
+        self.log(format!("move:{dx},{dy}"));
         Ok(())
     }
     fn type_text(&self, text: &str, enter: bool) -> Result<(), String> {
@@ -112,6 +120,9 @@ impl PlatformBackend for MockPlatform {
     }
     fn foreground_app_id(&self) -> Option<String> {
         self.live_foreground_app.lock().unwrap().clone()
+    }
+    fn is_app_switcher_open(&self) -> Option<bool> {
+        *self.app_switcher_open.lock().unwrap()
     }
     fn focus_chat_input(&self) -> Result<bool, String> {
         self.log("focus_chat");
@@ -165,6 +176,9 @@ impl PlatformBackend for MockPlatform {
     }
     fn audio_recognizer_listening(&self) -> Option<bool> {
         *self.recognizer_listening.lock().unwrap()
+    }
+    fn audio_post_switch_trigger_delay_ms(&self) -> u64 {
+        *self.post_switch_delay_ms.lock().unwrap()
     }
     fn audio_stop_checked(&self) -> Result<(), String> {
         self.audio_stop();
@@ -3817,5 +3831,315 @@ fn battery_belongs_to_the_paired_remote_and_warns_once_per_connection() {
     assert!(engine.battery_levels().is_empty());
     let (_, notes) = engine.handle_source_event_from(sid, SourceEvent::Battery(10), 60, &platform);
     assert_eq!(toasts(&notes), 1);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn post_switch_trigger_delay_waits_before_hotkey_and_cancels_cleanly_on_early_release() {
+    let dir = std::env::temp_dir().join(format!("remotehub-rt-post-switch-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let platform = MockPlatform::default();
+    *platform.virtual_mic_ready.lock().unwrap() = true;
+    *platform.post_switch_delay_ms.lock().unwrap() = 340;
+    let mut engine = RuntimeEngine::new(dir.clone(), None);
+    let mut lib = sample_library();
+    lib.remotes[0].voice.mic_source = MicSource::Remote;
+    lib.remotes[0].voice.trigger_mode = TriggerMode::Hold;
+    lib.remotes[0].voice.trigger_keys = vec!["alt".into()];
+    lib.remotes[0].voice_protocol = Some(VoiceProtocolId::AtvVoice);
+    engine.set_library(lib, &platform).unwrap();
+    let _ = engine.handle_source_event_from(
+        Some("ble:dongle"),
+        SourceEvent::StatusChanged(SourceStatus {
+            source_id: "ble:dongle".into(),
+            transport: TransportKind::BleDirect,
+            keys: ChannelHealth::Ready,
+            voice: ChannelHealth::Ready,
+            exclusive_keys: true,
+        }),
+        0,
+        &platform,
+    );
+    let _ = platform.take();
+
+    // 1. Normal take: audio starts immediately, hotkey waits 340 ms, early PCM is held until lead ends.
+    let _ = engine.handle_source_event_from(Some("ble:dongle"), SourceEvent::VoiceStart, 1_000, &platform);
+    assert_eq!(platform.take(), vec!["audio_start:0"]);
+
+    // Early PCM at +200 ms must NOT fire hotkey or flush to virtual mic yet.
+    let pcm = vec![0x10u8; 512];
+    let _ = engine.handle_source_event_from(Some("ble:dongle"), SourceEvent::VoicePcm16k(pcm.clone()), 1_200, &platform);
+    assert!(platform.take().is_empty());
+
+    // At +340 ms, hotkey fires (PCM still held for lead-in).
+    let _ = engine.tick(1_340, &platform);
+    assert_eq!(platform.take(), vec!["keys:alt:down"]);
+
+    // After 340 + 250 = 590 ms, held PCM flushes cleanly.
+    let _ = engine.tick(1_590, &platform);
+    assert_eq!(platform.take(), vec!["audio_pcm:512"]);
+
+    // End and finish drain -> audio stops, hotkey releases, read-only stats recorded.
+    let _ = engine.handle_source_event_from(Some("ble:dongle"), SourceEvent::VoiceEnd, 1_700, &platform);
+    let _ = engine.tick(2_100, &platform);
+    let evs = platform.take();
+    assert!(evs.contains(&"audio_stop".to_string()));
+    assert!(evs.contains(&"keys:alt:up".to_string()));
+    assert!(engine.last_voice_take_stats().is_some_and(|s| s.samples == 256));
+
+    // 2. Early release before 340 ms: stops audio without ever waking the IME hotkey.
+    let _ = engine.handle_source_event_from(Some("ble:dongle"), SourceEvent::VoiceStart, 3_000, &platform);
+    let _ = platform.take();
+    let _ = engine.handle_source_event_from(Some("ble:dongle"), SourceEvent::VoiceEnd, 3_150, &platform);
+    let evs = platform.take();
+    assert_eq!(evs, vec!["audio_stop"]);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn mouse_move_mode_tap_acceleration_drag_passthrough_and_safe_exit() {
+    use remotehub_core::gestures::LONG_PRESS_MS;
+    use remotehub_core::model::{Button, MouseMoveSpec, Profile};
+    use std::collections::BTreeMap;
+
+    let dir = std::env::temp_dir().join(format!("remotehub-mousemove-test-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let platform = MockPlatform::default();
+
+    let mut bindings = BTreeMap::new();
+    bindings.insert("up".into(), "b-up".into());
+    bindings.insert("down".into(), "b-down".into());
+    bindings.insert("left".into(), "b-left".into());
+    bindings.insert("right".into(), "b-right".into());
+    bindings.insert("ok".into(), "b-ok".into());
+    bindings.insert("back".into(), "b-back".into());
+
+    let mk = |id: &str, name: &str, trigger: &str, role: &str| Button {
+        id: id.into(),
+        name: name.into(),
+        trigger: trigger.into(),
+        extra_triggers: Vec::new(),
+        role: role.into(),
+        rect: [0.0, 0.0, 0.1, 0.1],
+        action: Action::None,
+        double_action: Action::None,
+        long_action: Action::None,
+        raw_packet: None,
+    };
+
+    let mut opener = mk("b-home", "首页", "hid:12:547", "");
+    opener.long_action = Action::MouseMove {
+        spec: MouseMoveSpec { bindings },
+    };
+    let mut vol = mk("b-vol", "音量+", "hid:12:233", "");
+    vol.action = Action::Common {
+        target: "volume_up".into(),
+    };
+
+    let mut lib = sample_library();
+    lib.remotes[0].profiles[0] = Profile {
+        id: "p1".into(),
+        name: "默认".into(),
+        vendor: 0x18D1,
+        product: 0x9450,
+        image: String::new(),
+        version: 1,
+        buttons: vec![
+            opener,
+            mk("b-up", "上", "hid:7:82", "up"),
+            mk("b-down", "下", "hid:7:81", "down"),
+            mk("b-left", "左", "hid:7:80", "left"),
+            mk("b-right", "右", "hid:7:79", "right"),
+            mk("b-ok", "确定", "hid:7:40", "ok"),
+            mk("b-back", "返回", "hid:12:548", "back"),
+            vol,
+        ],
+        app_layers: Vec::new(),
+    };
+
+    let mut engine = RuntimeEngine::new(dir.clone(), None);
+    engine.set_library(lib, &platform).unwrap();
+    let _ = platform.take();
+
+    let key = |eng: &mut RuntimeEngine, trig: &str, down: bool, ms: u64| {
+        eng.handle_source_event(
+            SourceEvent::Key {
+                trigger: trig.into(),
+                down,
+                raw_packet: None,
+            },
+            ms,
+            &platform,
+        )
+    };
+
+    // 1. Long-press opener enters Mouse Move Mode; releasing opener keeps it active.
+    key(&mut engine, "hid:12:547", true, 100);
+    engine.tick(100 + LONG_PRESS_MS, &platform);
+    assert!(matches!(
+        engine.hud_snapshot(),
+        HudSnapshot::MouseMove {
+            left_held: false,
+            ..
+        }
+    ));
+    key(&mut engine, "hid:12:547", false, 100 + LONG_PRESS_MS + 40);
+    assert!(matches!(engine.hud_snapshot(), HudSnapshot::MouseMove { .. }));
+    assert!(!engine.needs_fast_tick());
+
+    // 2. Quick tap left -> immediate 8 px step, no continuous move before 120 ms delay.
+    key(&mut engine, "hid:7:80", true, 1000);
+    assert_eq!(platform.take(), vec!["move:-8,0"]);
+    assert!(engine.needs_fast_tick());
+    engine.tick(1080, &platform);
+    assert!(platform.take().is_empty());
+    key(&mut engine, "hid:7:80", false, 1090);
+    assert!(!engine.needs_fast_tick());
+
+    // 3. Hold right -> accelerates smoothly over time (late 20 ms step > early 20 ms step).
+    key(&mut engine, "hid:7:79", true, 2000);
+    assert_eq!(platform.take(), vec!["move:8,0"]);
+    engine.tick(2110, &platform); // inside 120 ms grace window
+    assert!(platform.take().is_empty());
+    engine.tick(2140, &platform); // early ramp (~30 ms after grace -> min speed)
+    let early_step: i32 = platform
+        .take()
+        .iter()
+        .filter_map(|s| s.strip_prefix("move:"))
+        .map(|xy| xy.split(',').next().unwrap().parse::<i32>().unwrap())
+        .sum();
+    assert!(early_step > 0, "expected initial continuous movement, got {early_step}");
+
+    // Advance to peak acceleration (> 1220 ms held)
+    for t in (2160..=3300).step_by(20) {
+        engine.tick(t, &platform);
+    }
+    let _ = platform.take();
+    engine.tick(3330, &platform); // 30 ms at peak speed
+    let peak_step: i32 = platform
+        .take()
+        .iter()
+        .filter_map(|s| s.strip_prefix("move:"))
+        .map(|xy| xy.split(',').next().unwrap().parse::<i32>().unwrap())
+        .sum();
+    assert!(
+        peak_step > early_step * 3,
+        "expected strong acceleration: early={early_step}, peak={peak_step}"
+    );
+
+    // 4. Diagonal movement while right is already held + press down
+    key(&mut engine, "hid:7:81", true, 3350);
+    let _ = platform.take();
+    engine.tick(3380, &platform);
+    let diag = platform.take();
+    assert!(
+        diag.iter().any(|s| {
+            if let Some(xy) = s.strip_prefix("move:") {
+                let mut it = xy.split(',');
+                let dx: i32 = it.next().unwrap().parse().unwrap();
+                let dy: i32 = it.next().unwrap().parse().unwrap();
+                dx > 0 && dy > 0
+            } else {
+                false
+            }
+        }),
+        "expected diagonal dx>0 && dy>0, got {diag:?}"
+    );
+    key(&mut engine, "hid:7:79", false, 3400);
+    key(&mut engine, "hid:7:81", false, 3400);
+
+    // 5. OK tap = left click and stays in Mouse Move Mode!
+    let _ = platform.take();
+    key(&mut engine, "hid:7:40", true, 4000);
+    key(&mut engine, "hid:7:40", false, 4050);
+    assert_eq!(platform.take(), vec!["mouse:Left:down", "mouse:Left:up"]);
+    assert!(matches!(engine.hud_snapshot(), HudSnapshot::MouseMove { .. }));
+
+    // 6. Non-conflicting button passes through normally while in Mouse Move Mode!
+    key(&mut engine, "hid:12:233", true, 4200);
+    key(&mut engine, "hid:12:233", false, 4240);
+    assert_eq!(platform.take(), vec!["common:volume_up"]);
+    assert!(matches!(engine.hud_snapshot(), HudSnapshot::MouseMove { .. }));
+
+    // 7. Hold OK (drag) + press Back -> exits AND guarantees Left mouse release!
+    key(&mut engine, "hid:7:40", true, 5000);
+    assert!(matches!(
+        engine.hud_snapshot(),
+        HudSnapshot::MouseMove {
+            left_held: true,
+            ..
+        }
+    ));
+    let _ = platform.take();
+    key(&mut engine, "hid:12:548", true, 5100);
+    assert_eq!(platform.take(), vec!["mouse:Left:up"]);
+    assert_eq!(engine.hud_snapshot(), HudSnapshot::Hidden);
+
+    // 8. Re-enter and exit by pressing dedicated opener again!
+    key(&mut engine, "hid:12:547", true, 6000);
+    engine.tick(6000 + LONG_PRESS_MS, &platform);
+    key(&mut engine, "hid:12:547", false, 6000 + LONG_PRESS_MS + 30);
+    assert!(matches!(engine.hud_snapshot(), HudSnapshot::MouseMove { .. }));
+    key(&mut engine, "hid:12:547", true, 7000);
+    assert_eq!(engine.hud_snapshot(), HudSnapshot::Hidden);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn app_switcher_probes_os_state_releases_on_uipi_block_and_external_close() {
+    let dir = std::env::temp_dir().join(format!("remotehub-appswitch-test-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let platform = MockPlatform::default();
+    let mut lib = sample_library();
+    lib.remotes[0].profiles[0].buttons[0].action = Action::Common {
+        target: "app_switcher".into(),
+    };
+    let mut engine = RuntimeEngine::new(dir.clone(), None);
+    engine.set_library(lib, &platform).unwrap();
+    let _ = platform.take();
+
+    // 1. OS switcher probe says false (e.g. Windows UIPI blocked Alt+Tab): must retry Tab once,
+    //    release modifier cleanly, NOT keep AppSwitcher HUD open, and show an error toast!
+    *platform.app_switcher_open.lock().unwrap() = Some(false);
+    let (_, notes) = engine.handle_source_event(
+        SourceEvent::Key {
+            trigger: "hid:7:40".into(),
+            down: true,
+            raw_packet: None,
+        },
+        100,
+        &platform,
+    );
+    assert!(notes
+        .iter()
+        .any(|n| matches!(n, UiNotification::Toast { is_error: true, .. })));
+    assert!(!matches!(engine.hud_snapshot(), HudSnapshot::AppSwitcher));
+    let evs = platform.take();
+    assert_eq!(
+        evs,
+        vec!["keys:cmd:down", "tap:tab", "tap:tab", "keys:cmd:up"]
+    );
+
+    // 2. OS switcher opens (`Some(true)`), then closes externally (`Some(false)` on tick):
+    //    must release modifier and close AppSwitcher HUD automatically!
+    *platform.app_switcher_open.lock().unwrap() = Some(true);
+    engine.handle_source_event(
+        SourceEvent::Key {
+            trigger: "hid:7:40".into(),
+            down: true,
+            raw_packet: None,
+        },
+        500,
+        &platform,
+    );
+    assert_eq!(engine.hud_snapshot(), HudSnapshot::AppSwitcher);
+    assert_eq!(platform.take(), vec!["keys:cmd:down", "tap:tab"]);
+
+    *platform.app_switcher_open.lock().unwrap() = Some(false);
+    engine.tick(600, &platform);
+    assert_eq!(engine.hud_snapshot(), HudSnapshot::Hidden);
+    assert_eq!(platform.take(), vec!["keys:cmd:up"]);
+
     let _ = std::fs::remove_dir_all(&dir);
 }

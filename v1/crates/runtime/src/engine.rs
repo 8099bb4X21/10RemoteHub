@@ -8,8 +8,8 @@ use remotehub_core::gestures::{
     DEFAULT_HOLD_TIMEOUT_MS, GestureEvent, HoldTracker, KeyGesture, REPEAT_INITIAL_DELAY_MS,
 };
 use remotehub_core::model::{
-    Action, AppLayer, HoldMode, MacroStep, MicSource, MouseAction, Profile, RawKeyPacket, Remote,
-    RemoteLibrary, effective_button,
+    Action, AppLayer, HoldMode, MacroStep, MicSource, MouseAction, MouseMoveSpec, Profile,
+    RawKeyPacket, Remote, RemoteLibrary, effective_button,
 };
 use remotehub_core::nine_key::PinyinDictionary;
 use remotehub_core::protocols::VoiceProtocolId;
@@ -74,6 +74,74 @@ pub const LOW_BATTERY_PERCENT: u8 = 20;
 const REPEAT_INTERVAL_MS: u64 = 80;
 /// How long a receiver-opened USB voice stream waits for the voice key's HID press.
 const UNCLAIMED_USB_STREAM_MS: u64 = 1_500;
+
+/// Immediate micro-step (px) on each direction key press in Mouse Move Mode.
+const MOUSE_MOVE_TAP_PX: i32 = 8;
+/// Grace delay (ms) after key-down before continuous accelerated movement starts.
+const MOUSE_MOVE_HOLD_DELAY_MS: u64 = 120;
+/// Duration (ms) over which continuous movement ramps from min to max speed.
+const MOUSE_MOVE_RAMP_MS: f64 = 1_100.0;
+/// Initial continuous speed (px/s) right after the hold grace delay.
+const MOUSE_MOVE_MIN_SPEED: f64 = 180.0;
+/// Peak continuous speed (px/s) at full acceleration.
+const MOUSE_MOVE_MAX_SPEED: f64 = 1_400.0;
+/// Safety ceiling (ms) in case a remote key-up packet is dropped while moving.
+const MOUSE_MOVE_MAX_HOLD_MS: u64 = 30_000;
+
+#[derive(Debug, Clone)]
+struct MouseMoveState {
+    opener_id: String,
+    opener_closes_on_tap: bool,
+    up_id: String,
+    down_id: String,
+    left_id: String,
+    right_id: String,
+    ok_id: String,
+    back_id: Option<String>,
+    opener_label: String,
+    ok_label: String,
+    back_label: String,
+    dir_up: bool,
+    dir_down: bool,
+    dir_left: bool,
+    dir_right: bool,
+    left_held: bool,
+    move_started_ms: u64,
+    last_step_ms: u64,
+    rem_x: f64,
+    rem_y: f64,
+}
+
+impl MouseMoveState {
+    fn any_direction_held(&self) -> bool {
+        self.dir_up || self.dir_down || self.dir_left || self.dir_right
+    }
+
+    fn active_dir_label(&self) -> String {
+        let mut parts = Vec::with_capacity(2);
+        if self.dir_up && !self.dir_down {
+            parts.push("up");
+        } else if self.dir_down && !self.dir_up {
+            parts.push("down");
+        }
+        if self.dir_left && !self.dir_right {
+            parts.push("left");
+        } else if self.dir_right && !self.dir_left {
+            parts.push("right");
+        }
+        parts.join("_")
+    }
+
+    fn to_hud_snapshot(&self) -> HudSnapshot {
+        HudSnapshot::MouseMove {
+            active_dir: self.active_dir_label(),
+            left_held: self.left_held,
+            opener_label: self.opener_label.clone(),
+            ok_label: self.ok_label.clone(),
+            back_label: self.back_label.clone(),
+        }
+    }
+}
 
 const KNOWN_CHAT_APPS: &[&str] = &[
     "com.tencent.xinwechat",
@@ -221,7 +289,9 @@ pub struct RuntimeEngine {
     voice_decode_drops: u32,
     voice_output_drops: u32,
     overlays: OverlayManager,
+    mouse_move: Option<MouseMoveState>,
     app_switcher_holding_mod: Option<Vec<String>>,
+    app_switcher_seen_open: bool,
     suppressed_devices: BTreeSet<(u16, u16)>,
     /// Battery per source: (remote id, percent).
     batteries: HashMap<String, (String, u8)>,
@@ -333,7 +403,9 @@ impl RuntimeEngine {
             voice_decode_drops: 0,
             voice_output_drops: 0,
             overlays: OverlayManager::new(dict),
+            mouse_move: None,
             app_switcher_holding_mod: None,
+            app_switcher_seen_open: false,
             suppressed_devices: BTreeSet::new(),
             batteries: HashMap::new(),
             battery_low_warned: BTreeSet::new(),
@@ -784,7 +856,37 @@ impl RuntimeEngine {
     }
 
     pub fn hud_snapshot(&self) -> HudSnapshot {
-        self.overlays.snapshot()
+        let ov = self.overlays.snapshot();
+        if !matches!(ov, HudSnapshot::Hidden) {
+            return ov;
+        }
+        if let Some(mm) = &self.mouse_move {
+            return mm.to_hud_snapshot();
+        }
+        HudSnapshot::Hidden
+    }
+
+    /// True while continuous cursor movement is active and needs ~60 Hz ticks.
+    pub fn needs_fast_tick(&self) -> bool {
+        !self.paused
+            && !self.learn_mode
+            && self
+                .mouse_move
+                .as_ref()
+                .is_some_and(MouseMoveState::any_direction_held)
+    }
+
+    fn exit_mouse_move(
+        &mut self,
+        platform: &dyn PlatformBackend,
+        notes: &mut Vec<UiNotification>,
+    ) {
+        if let Some(mm) = self.mouse_move.take() {
+            if mm.left_held {
+                let _ = platform.mouse_button(MouseAction::Left, false);
+            }
+            notes.push(UiNotification::HudChanged(self.hud_snapshot()));
+        }
     }
 
     pub fn set_paused(
@@ -830,7 +932,7 @@ impl RuntimeEngine {
     ) -> Vec<UiNotification> {
         let mut notes = Vec::new();
         if let Some(action) = self.overlays.click_grid_cell(index) {
-            notes.push(UiNotification::HudChanged(self.overlays.snapshot()));
+            notes.push(UiNotification::HudChanged(self.hud_snapshot()));
             let _ = self.execute_action_inner("grid-click", &action, now_ms, platform, &mut notes);
         }
         notes
@@ -889,7 +991,7 @@ impl RuntimeEngine {
         }
         let mut notes = vec![UiNotification::LibraryChanged];
         if !enabled && self.overlays.hide_voice_status() {
-            notes.push(UiNotification::HudChanged(self.overlays.snapshot()));
+            notes.push(UiNotification::HudChanged(self.hud_snapshot()));
         } else if enabled && self.voice.is_active() {
             let is_remote = self.voice.owner() == Some(crate::voice_session::VoiceOwner::RemoteMic);
             let label = if is_remote {
@@ -898,7 +1000,7 @@ impl RuntimeEngine {
                 "正在语音输入 · 电脑麦克风".to_string()
             };
             if self.overlays.show_voice_status(label, is_remote) {
-                notes.push(UiNotification::HudChanged(self.overlays.snapshot()));
+                notes.push(UiNotification::HudChanged(self.hud_snapshot()));
             }
         }
         Ok(notes)
@@ -1045,6 +1147,11 @@ impl RuntimeEngine {
     /// A voice session (remote mic or PC-mic trigger) is running.
     pub fn voice_busy(&self) -> bool {
         self.voice.is_active() || self.voice.has_pending_remote_start()
+    }
+
+    /// Read-only numeric PCM level summary of the last completed remote-mic take (for diagnostics).
+    pub fn last_voice_take_stats(&self) -> Option<crate::voice_session::PcmTakeSummary> {
+        self.voice.last_take_stats()
     }
 
     pub fn set_library_checked(
@@ -1635,9 +1742,79 @@ impl RuntimeEngine {
         // 0. Overlay timeouts (CheatSheet 6s, AppSwitcher 1.2s idle / 15s cap, HUD toast 2.6s)
         let (hud_changed, ov_effect) = self.overlays.tick(now_ms);
         if hud_changed {
-            notes.push(UiNotification::HudChanged(self.overlays.snapshot()));
+            notes.push(UiNotification::HudChanged(self.hud_snapshot()));
         }
         self.handle_overlay_effect(ov_effect, now_ms, platform, &mut notes);
+
+        // 0a. If the OS native app switcher closed externally (e.g. mouse click or OS dismiss on
+        // Windows), immediately release the held Alt/Cmd modifier and hide the HUD so it never sticks.
+        if self.overlays.is_app_switcher() {
+            match platform.is_app_switcher_open() {
+                Some(true) => self.app_switcher_seen_open = true,
+                Some(false) if self.app_switcher_seen_open => {
+                    self.app_switcher_seen_open = false;
+                    if let Some(mod_keys) = self.app_switcher_holding_mod.take() {
+                        let _ = platform.send_keys(&mod_keys, false);
+                    }
+                    self.overlays.close();
+                    notes.push(UiNotification::HudChanged(self.hud_snapshot()));
+                }
+                _ => {}
+            }
+        }
+
+        // 0b. Continuous accelerated cursor motion while Mouse Move Mode holds a direction key.
+        if !self.paused && !self.learn_mode {
+            let mut move_delta: Option<(i32, i32)> = None;
+            let mut hud_dirty = false;
+            if let Some(mm) = self.mouse_move.as_mut() {
+                if mm.any_direction_held() {
+                    let held_ms = now_ms.saturating_sub(mm.move_started_ms);
+                    if held_ms >= MOUSE_MOVE_MAX_HOLD_MS {
+                        mm.dir_up = false;
+                        mm.dir_down = false;
+                        mm.dir_left = false;
+                        mm.dir_right = false;
+                        mm.rem_x = 0.0;
+                        mm.rem_y = 0.0;
+                        hud_dirty = true;
+                    } else if held_ms < MOUSE_MOVE_HOLD_DELAY_MS {
+                        mm.last_step_ms = now_ms;
+                    } else {
+                        let dt_ms = now_ms.saturating_sub(mm.last_step_ms).min(100);
+                        if dt_ms > 0 {
+                            mm.last_step_ms = now_ms;
+                            let raw_x = (i32::from(mm.dir_right) - i32::from(mm.dir_left)) as f64;
+                            let raw_y = (i32::from(mm.dir_down) - i32::from(mm.dir_up)) as f64;
+                            let len = raw_x.hypot(raw_y);
+                            if len > 0.0 {
+                                let ramp = ((held_ms - MOUSE_MOVE_HOLD_DELAY_MS) as f64
+                                    / MOUSE_MOVE_RAMP_MS)
+                                    .clamp(0.0, 1.0);
+                                let speed = MOUSE_MOVE_MIN_SPEED
+                                    + (MOUSE_MOVE_MAX_SPEED - MOUSE_MOVE_MIN_SPEED) * (ramp * ramp);
+                                let dist = speed * (dt_ms as f64 / 1000.0);
+                                mm.rem_x += (raw_x / len) * dist;
+                                mm.rem_y += (raw_y / len) * dist;
+                                let dx = mm.rem_x.trunc() as i32;
+                                let dy = mm.rem_y.trunc() as i32;
+                                mm.rem_x -= f64::from(dx);
+                                mm.rem_y -= f64::from(dy);
+                                if dx != 0 || dy != 0 {
+                                    move_delta = Some((dx, dy));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            if let Some((dx, dy)) = move_delta {
+                let _ = platform.move_mouse_delta(dx, dy);
+            }
+            if hud_dirty {
+                notes.push(UiNotification::HudChanged(self.hud_snapshot()));
+            }
+        }
 
         // 1. Gesture timers (never fire stale gestures while in learn mode or paused)
         if !self.learn_mode && !self.paused {
@@ -1762,7 +1939,16 @@ impl RuntimeEngine {
         if let Some(mod_keys) = self.app_switcher_holding_mod.take() {
             let _ = platform.send_keys(&mod_keys, false);
         }
-        if self.overlays.is_visible() {
+        self.app_switcher_seen_open = false;
+        let had_mouse_move = if let Some(mm) = self.mouse_move.take() {
+            if mm.left_held {
+                let _ = platform.mouse_button(MouseAction::Left, false);
+            }
+            true
+        } else {
+            false
+        };
+        if self.overlays.is_visible() || had_mouse_move {
             self.overlays.close();
             notes.push(UiNotification::HudChanged(HudSnapshot::Hidden));
         }
@@ -1883,7 +2069,7 @@ impl RuntimeEngine {
                     is_error: true,
                 });
                 self.overlays.show_toast(message, true, now_ms);
-                notes.push(UiNotification::HudChanged(self.overlays.snapshot()));
+                notes.push(UiNotification::HudChanged(self.hud_snapshot()));
             }
         } else if percent > LOW_BATTERY_PERCENT.saturating_add(5) {
             // New batteries: remind again if it runs low later.
@@ -1989,7 +2175,7 @@ impl RuntimeEngine {
                 is_error: false,
             });
             self.overlays.show_toast(msg, false, now_ms);
-            notes.push(UiNotification::HudChanged(self.overlays.snapshot()));
+            notes.push(UiNotification::HudChanged(self.hud_snapshot()));
             return None;
         }
 
@@ -2048,13 +2234,168 @@ impl RuntimeEngine {
             }
         }
 
+        // 0c. Unconditional release for any held direction or left-drag inside Mouse Move Mode,
+        // even if a transient interactive HUD opened while a key was held.
+        if !down {
+            if let Some(mm) = self.mouse_move.as_mut() {
+                let mut handled_release = false;
+                let mut release_left = false;
+                if eff_btn.id == mm.up_id && mm.dir_up {
+                    mm.dir_up = false;
+                    handled_release = true;
+                } else if eff_btn.id == mm.down_id && mm.dir_down {
+                    mm.dir_down = false;
+                    handled_release = true;
+                } else if eff_btn.id == mm.left_id && mm.dir_left {
+                    mm.dir_left = false;
+                    handled_release = true;
+                } else if eff_btn.id == mm.right_id && mm.dir_right {
+                    mm.dir_right = false;
+                    handled_release = true;
+                } else if eff_btn.id == mm.ok_id && mm.left_held {
+                    mm.left_held = false;
+                    release_left = true;
+                    handled_release = true;
+                }
+                if handled_release {
+                    if !mm.any_direction_held() {
+                        mm.rem_x = 0.0;
+                        mm.rem_y = 0.0;
+                    }
+                    if release_left {
+                        if let Err(e) = platform.mouse_button(MouseAction::Left, false) {
+                            notes.push(UiNotification::Toast {
+                                message: e,
+                                is_error: true,
+                            });
+                        }
+                    }
+                    notes.push(UiNotification::HudChanged(self.hud_snapshot()));
+                    return None;
+                }
+            }
+        }
+
         // 1. If an interactive HUD overlay is open, let it intercept navigation & keypad buttons.
         if self.overlays.is_open() {
             let (consumed, effect) = self.overlays.handle_button(&eff_btn, down, now_ms);
             if consumed {
-                notes.push(UiNotification::HudChanged(self.overlays.snapshot()));
+                notes.push(UiNotification::HudChanged(self.hud_snapshot()));
                 self.handle_overlay_effect(effect, now_ms, platform, notes);
                 return None;
+            }
+        }
+
+        // 1b. Mouse Move Mode intercepts its 5 control keys (up/down/left/right/ok), optional
+        // Back exit key, and dedicated opener tap-to-exit. All other keys pass through normally.
+        if self.mouse_move.is_some() {
+            enum MmAction {
+                Ignore,
+                MoveTap(i32, i32),
+                LeftDown,
+                Exit,
+                ExitOpener,
+                PassThrough,
+            }
+            let act = {
+                let mm = self.mouse_move.as_mut().unwrap();
+                if eff_btn.id == mm.up_id
+                    || eff_btn.id == mm.down_id
+                    || eff_btn.id == mm.left_id
+                    || eff_btn.id == mm.right_id
+                {
+                    if down {
+                        let was_any = mm.any_direction_held();
+                        let (already, step) = if eff_btn.id == mm.up_id {
+                            let a = mm.dir_up;
+                            mm.dir_up = true;
+                            (a, (0, -MOUSE_MOVE_TAP_PX))
+                        } else if eff_btn.id == mm.down_id {
+                            let a = mm.dir_down;
+                            mm.dir_down = true;
+                            (a, (0, MOUSE_MOVE_TAP_PX))
+                        } else if eff_btn.id == mm.left_id {
+                            let a = mm.dir_left;
+                            mm.dir_left = true;
+                            (a, (-MOUSE_MOVE_TAP_PX, 0))
+                        } else {
+                            let a = mm.dir_right;
+                            mm.dir_right = true;
+                            (a, (MOUSE_MOVE_TAP_PX, 0))
+                        };
+                        if already {
+                            MmAction::Ignore
+                        } else {
+                            if !was_any {
+                                mm.move_started_ms = now_ms;
+                                mm.last_step_ms = now_ms;
+                                mm.rem_x = 0.0;
+                                mm.rem_y = 0.0;
+                            }
+                            MmAction::MoveTap(step.0, step.1)
+                        }
+                    } else {
+                        MmAction::Ignore
+                    }
+                } else if eff_btn.id == mm.ok_id {
+                    if down {
+                        if mm.left_held {
+                            MmAction::Ignore
+                        } else {
+                            mm.left_held = true;
+                            MmAction::LeftDown
+                        }
+                    } else {
+                        MmAction::Ignore
+                    }
+                } else if mm.back_id.as_deref() == Some(eff_btn.id.as_str()) {
+                    if down {
+                        MmAction::Exit
+                    } else {
+                        MmAction::Ignore
+                    }
+                } else if mm.opener_closes_on_tap && eff_btn.id == mm.opener_id {
+                    if down {
+                        MmAction::ExitOpener
+                    } else {
+                        MmAction::Ignore
+                    }
+                } else {
+                    MmAction::PassThrough
+                }
+            };
+            match act {
+                MmAction::Ignore => return None,
+                MmAction::MoveTap(dx, dy) => {
+                    if let Err(e) = platform.move_mouse_delta(dx, dy) {
+                        notes.push(UiNotification::Toast {
+                            message: e,
+                            is_error: true,
+                        });
+                    }
+                    notes.push(UiNotification::HudChanged(self.hud_snapshot()));
+                    return None;
+                }
+                MmAction::LeftDown => {
+                    if let Err(e) = platform.mouse_button(MouseAction::Left, true) {
+                        notes.push(UiNotification::Toast {
+                            message: e,
+                            is_error: true,
+                        });
+                    }
+                    notes.push(UiNotification::HudChanged(self.hud_snapshot()));
+                    return None;
+                }
+                MmAction::Exit => {
+                    self.exit_mouse_move(platform, notes);
+                    return None;
+                }
+                MmAction::ExitOpener => {
+                    self.gestures.remove(&eff_btn.id);
+                    self.exit_mouse_move(platform, notes);
+                    return None;
+                }
+                MmAction::PassThrough => {}
             }
         }
 
@@ -2227,7 +2568,7 @@ impl RuntimeEngine {
                 }
                 Action::CheatSheet if self.overlays.is_cheat_sheet() => {
                     self.overlays.close();
-                    notes.push(UiNotification::HudChanged(HudSnapshot::Hidden));
+                    notes.push(UiNotification::HudChanged(self.hud_snapshot()));
                 }
                 _ => {}
             },
@@ -2283,11 +2624,13 @@ impl RuntimeEngine {
                 let _ = platform.tap_keys(&step_keys);
             }
             OverlayEffect::AppSwitcherCommit => {
+                self.app_switcher_seen_open = false;
                 if let Some(mod_keys) = self.app_switcher_holding_mod.take() {
                     let _ = platform.send_keys(&mod_keys, false);
                 }
             }
             OverlayEffect::AppSwitcherCancel => {
+                self.app_switcher_seen_open = false;
                 let _ = platform.tap_keys(&["esc".to_string()]);
                 if let Some(mod_keys) = self.app_switcher_holding_mod.take() {
                     let _ = platform.send_keys(&mod_keys, false);
@@ -2316,7 +2659,7 @@ impl RuntimeEngine {
                 is_error: true,
             });
             self.overlays.show_toast(err, true, now_ms);
-            notes.push(UiNotification::HudChanged(self.overlays.snapshot()));
+            notes.push(UiNotification::HudChanged(self.hud_snapshot()));
         }
     }
 
@@ -2358,10 +2701,49 @@ impl RuntimeEngine {
                         vec!["alt".to_string()]
                     };
                     platform.send_keys(&mod_key, true)?;
-                    let _ = platform.tap_keys(&["tab".to_string()]);
+                    if let Err(err) = platform.tap_keys(&["tab".to_string()]) {
+                        let _ = platform.send_keys(&mod_key, false);
+                        return Err(err);
+                    }
+                    // On platforms that can probe the native switcher (Windows), verify it actually
+                    // opened; poll briefly so fast PCs return immediately while busy Win11 PCs don't
+                    // get a spurious 2nd Tab. Retry Tab once if still closed, and if UIPI blocked it
+                    // (e.g. elevated foreground window), release Alt immediately instead of showing a fake HUD.
+                    let mut seen_open = false;
+                    if let Some(mut open) = platform.is_app_switcher_open() {
+                        for _ in 0..4 {
+                            if open {
+                                break;
+                            }
+                            std::thread::sleep(std::time::Duration::from_millis(40));
+                            open = platform.is_app_switcher_open().unwrap_or(false);
+                        }
+                        if !open {
+                            let _ = platform.tap_keys(&["tab".to_string()]);
+                            for _ in 0..4 {
+                                open = platform.is_app_switcher_open().unwrap_or(false);
+                                if open {
+                                    break;
+                                }
+                                std::thread::sleep(std::time::Duration::from_millis(40));
+                            }
+                            if !open {
+                                open = platform.is_app_switcher_open().unwrap_or(false);
+                            }
+                        }
+                        if !open {
+                            let _ = platform.send_keys(&mod_key, false);
+                            return Err(
+                                "系统未弹出应用切换器（当前前台窗口可能具有管理员权限，Windows 会拦截普通程序发送 Alt+Tab；请先切回普通窗口，或以管理员身份运行 10RemoteHub）"
+                                    .to_string(),
+                            );
+                        }
+                        seen_open = true;
+                    }
                     self.app_switcher_holding_mod = Some(mod_key);
+                    self.app_switcher_seen_open = seen_open;
                     self.overlays.open_app_switcher(owner_id.to_string(), now_ms);
-                    notes.push(UiNotification::HudChanged(self.overlays.snapshot()));
+                    notes.push(UiNotification::HudChanged(self.hud_snapshot()));
                     Ok(())
                 } else {
                     if matches!(target.as_str(), "page_up" | "page_down") {
@@ -2412,7 +2794,7 @@ impl RuntimeEngine {
             Action::Text { text, enter } => platform.type_text(text, *enter),
             Action::Grid { target, cells } => {
                 self.overlays.open_grid(target.clone(), cells.clone());
-                notes.push(UiNotification::HudChanged(self.overlays.snapshot()));
+                notes.push(UiNotification::HudChanged(self.hud_snapshot()));
                 Ok(())
             }
             Action::NineKey { spec } => {
@@ -2455,7 +2837,7 @@ impl RuntimeEngine {
                     names,
                     exit_key.as_ref().map(|b| b.id.as_str()),
                 );
-                notes.push(UiNotification::HudChanged(self.overlays.snapshot()));
+                notes.push(UiNotification::HudChanged(self.hud_snapshot()));
                 Ok(())
             }
             Action::CheatSheet => {
@@ -2466,7 +2848,7 @@ impl RuntimeEngine {
                     let layer = self.active_app_layer(remote, profile).cloned();
                     self.overlays
                         .open_cheat_sheet_for(rid, rname, &prof, layer.as_ref(), now_ms);
-                    notes.push(UiNotification::HudChanged(self.overlays.snapshot()));
+                    notes.push(UiNotification::HudChanged(self.hud_snapshot()));
                 }
                 Ok(())
             }
@@ -2505,8 +2887,141 @@ impl RuntimeEngine {
                         .and_then(|()| platform.mouse_button(*target, false))
                 }
             }
+            Action::MouseMove { spec } => {
+                if self.mouse_move.is_some() {
+                    self.exit_mouse_move(platform, notes);
+                    return Ok(());
+                }
+                let state = self.resolve_mouse_move_state(owner_id, spec)?;
+                self.mouse_move = Some(state);
+                notes.push(UiNotification::HudChanged(self.hud_snapshot()));
+                Ok(())
+            }
             Action::MacShortcut { target } => platform.run_mac_shortcut(target),
         }
+    }
+
+    fn resolve_mouse_move_state(
+        &self,
+        owner_id: &str,
+        spec: &MouseMoveSpec,
+    ) -> Result<MouseMoveState, String> {
+        let Some((remote, profile)) = self.active_remote_and_profile() else {
+            return Err("当前没有激活的遥控器配置，无法进入鼠标移动模式".to_string());
+        };
+        let layer = self.active_app_layer(remote, profile);
+        let opener_btn = profile
+            .buttons
+            .iter()
+            .find(|b| b.id == owner_id)
+            .map(|raw| effective_button(raw, layer));
+        let opener_closes_on_tap = opener_btn.as_ref().is_some_and(|b| {
+            b.action.is_none() || matches!(b.action, Action::MouseMove { .. })
+        });
+        let opener_label = opener_btn
+            .as_ref()
+            .map(|b| b.name.clone())
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| "触发键".to_string());
+
+        let resolve_required = |slot: &str, label: &str| -> Result<(String, String), String> {
+            if let Some(id) = spec.bindings.get(slot).map(String::as_str).map(str::trim).filter(|s| !s.is_empty()) {
+                if id == owner_id {
+                    return Err(format!(
+                        "鼠标移动模式的「{label}」不能与触发键相同，请先在设置中修改键位"
+                    ));
+                }
+                let btn = profile.buttons.iter().find(|b| b.id == id).ok_or_else(|| {
+                    format!("鼠标移动模式的「{label}」绑定按键不存在，请重新指定键位")
+                })?;
+                return Ok((btn.id.clone(), btn.name.clone()));
+            }
+            if !spec.bindings.is_empty() {
+                return Err(format!(
+                    "鼠标移动模式缺少「{label}」按键绑定，请先补全全部 5 个控制键"
+                ));
+            }
+            let btn = profile
+                .buttons
+                .iter()
+                .find(|b| b.configurable() && b.id != owner_id && b.role.eq_ignore_ascii_case(slot))
+                .ok_or_else(|| {
+                    format!("未自动识别到「{label}」按键，请在「设置鼠标控制键」里手动指定")
+                })?;
+            Ok((btn.id.clone(), btn.name.clone()))
+        };
+
+        let (up_id, _) = resolve_required("up", "上")?;
+        let (down_id, _) = resolve_required("down", "下")?;
+        let (left_id, _) = resolve_required("left", "左")?;
+        let (right_id, _) = resolve_required("right", "右")?;
+        let (ok_id, ok_name) = resolve_required("ok", "确定")?;
+
+        let control_ids = [
+            up_id.as_str(),
+            down_id.as_str(),
+            left_id.as_str(),
+            right_id.as_str(),
+            ok_id.as_str(),
+        ];
+        let mut seen = BTreeSet::new();
+        for id in control_ids {
+            if !seen.insert(id) {
+                return Err("鼠标移动模式的 5 个控制键不能重复绑定同一个按键".to_string());
+            }
+        }
+
+        let back_btn = spec
+            .bindings
+            .get("back")
+            .map(String::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .and_then(|id| {
+                if seen.contains(id) {
+                    None
+                } else {
+                    profile.buttons.iter().find(|b| b.id == id)
+                }
+            })
+            .or_else(|| {
+                profile.buttons.iter().find(|b| {
+                    b.configurable()
+                        && b.id != owner_id
+                        && !seen.contains(b.id.as_str())
+                        && crate::overlays::is_back_role(b)
+                })
+            });
+
+        Ok(MouseMoveState {
+            opener_id: owner_id.to_string(),
+            opener_closes_on_tap,
+            up_id,
+            down_id,
+            left_id,
+            right_id,
+            ok_id,
+            back_id: back_btn.map(|b| b.id.clone()),
+            opener_label,
+            ok_label: if ok_name.trim().is_empty() {
+                "确定".to_string()
+            } else {
+                ok_name
+            },
+            back_label: back_btn
+                .map(|b| b.name.clone())
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or_default(),
+            dir_up: false,
+            dir_down: false,
+            dir_left: false,
+            dir_right: false,
+            left_held: false,
+            move_started_ms: 0,
+            last_step_ms: 0,
+            rem_x: 0.0,
+            rem_y: 0.0,
+        })
     }
 
     fn cycle_profile(
@@ -2559,7 +3074,7 @@ impl RuntimeEngine {
             is_error: false,
         });
         self.overlays.show_toast(msg, false, now_ms);
-        notes.push(UiNotification::HudChanged(self.overlays.snapshot()));
+        notes.push(UiNotification::HudChanged(self.hud_snapshot()));
         Ok(())
     }
 
@@ -2588,14 +3103,14 @@ impl RuntimeEngine {
                             "正在语音输入 · 电脑麦克风".to_string()
                         };
                         if self.overlays.show_voice_status(label, remote_mic) {
-                            notes.push(UiNotification::HudChanged(self.overlays.snapshot()));
+                            notes.push(UiNotification::HudChanged(self.hud_snapshot()));
                         }
                     }
                 }
                 VoiceEvent::Level(level) => {
                     notes.push(UiNotification::VoiceLevel { level });
                     if self.show_voice_hud_enabled() && self.overlays.update_voice_level(level) {
-                        notes.push(UiNotification::HudChanged(self.overlays.snapshot()));
+                        notes.push(UiNotification::HudChanged(self.hud_snapshot()));
                     }
                 }
                 VoiceEvent::Stopped => {
@@ -2610,7 +3125,7 @@ impl RuntimeEngine {
                     notes.push(UiNotification::VoiceLevel { level: 0 });
                     notes.push(UiNotification::VoiceActive { active: false });
                     if self.overlays.hide_voice_status() {
-                        notes.push(UiNotification::HudChanged(self.overlays.snapshot()));
+                        notes.push(UiNotification::HudChanged(self.hud_snapshot()));
                     }
                 }
                 VoiceEvent::Notice(message) => {
@@ -2636,7 +3151,7 @@ impl RuntimeEngine {
                         is_error: false,
                     });
                     self.overlays.show_toast(msg, false, now_ms);
-                    notes.push(UiNotification::HudChanged(self.overlays.snapshot()));
+                    notes.push(UiNotification::HudChanged(self.hud_snapshot()));
                 }
                 VoiceEvent::Error { reason, message } => {
                     self.diagnostics.push(DiagnosticEvent::Error { reason });
@@ -2647,7 +3162,7 @@ impl RuntimeEngine {
                         is_error: true,
                     });
                     self.overlays.show_toast(message, true, now_ms);
-                    notes.push(UiNotification::HudChanged(self.overlays.snapshot()));
+                    notes.push(UiNotification::HudChanged(self.hud_snapshot()));
                 }
             }
         }
@@ -2720,7 +3235,10 @@ mod tests {
             self.record(format!("mouse:{button:?}:{down}"))
         }
         fn mouse_double_click(&self) -> Result<(), String> {
-            Ok(())
+            self.record("mouse:double".into())
+        }
+        fn move_mouse_delta(&self, dx: i32, dy: i32) -> Result<(), String> {
+            self.record(format!("move:{dx},{dy}"))
         }
         fn type_text(&self, text: &str, enter: bool) -> Result<(), String> {
             self.record(format!("text:{text}:{enter}"))

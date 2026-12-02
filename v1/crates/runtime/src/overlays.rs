@@ -61,6 +61,18 @@ pub enum HudSnapshot {
         remote_mic: bool,
         level: u8,
     },
+    MouseMove {
+        #[serde(default)]
+        active_dir: String,
+        #[serde(default)]
+        left_held: bool,
+        #[serde(default)]
+        opener_label: String,
+        #[serde(default)]
+        ok_label: String,
+        #[serde(default)]
+        back_label: String,
+    },
     Toast {
         message: String,
         is_error: bool,
@@ -230,6 +242,7 @@ pub fn format_action_brief(action: &Action) -> String {
             MouseAction::Middle => "鼠标中键".to_string(),
             MouseAction::LeftDouble => "鼠标双击".to_string(),
         },
+        Action::MouseMove { .. } => "鼠标移动模式".to_string(),
         Action::MacShortcut { target } => format!("快捷指令 · {target}"),
         Action::RepeatSingle => "连发单击".to_string(),
     }
@@ -273,6 +286,10 @@ impl OverlayManager {
 
     pub fn is_cheat_sheet(&self) -> bool {
         matches!(self.active, ActiveOverlay::CheatSheet { .. })
+    }
+
+    pub fn is_app_switcher(&self) -> bool {
+        matches!(self.active, ActiveOverlay::AppSwitcher { .. })
     }
 
     pub fn close(&mut self) {
@@ -673,7 +690,12 @@ impl OverlayManager {
                         self.active = ActiveOverlay::None;
                         (true, OverlayEffect::AppSwitcherCancel)
                     }
-                    _ => (true, OverlayEffect::None),
+                    // Any other key commits & releases the held Alt/Cmd modifier (parity with v0.3.2
+                    // `app_switcher.py::handle_key` -> `finish("other_key")`), preventing stuck Alt/Cmd.
+                    _ => {
+                        self.active = ActiveOverlay::None;
+                        (true, OverlayEffect::AppSwitcherCommit)
+                    }
                 }
             }
             ActiveOverlay::Grid {
@@ -965,7 +987,7 @@ pub const HUD_EDGE_MARGIN: f64 = 8.0;
 /// corner; panels (grid, cheat sheet, app switcher, toast) are centred.
 pub fn hud_placement(kind: &str) -> (&'static str, &'static str) {
     match kind {
-        "voice_status" => ("top_right", "top_right"),
+        "voice_status" | "mouse_move" | "app_switcher" => ("top_right", "top_right"),
         "nine_key" => ("input", "bottom_right"),
         _ => ("center", "center"),
     }

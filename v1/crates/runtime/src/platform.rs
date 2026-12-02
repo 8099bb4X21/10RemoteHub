@@ -403,6 +403,9 @@ pub trait PlatformBackend: Send + Sync {
     fn scroll(&self, up: bool) -> Result<(), String>;
     fn mouse_button(&self, button: MouseAction, down: bool) -> Result<(), String>;
     fn mouse_double_click(&self) -> Result<(), String>;
+    fn move_mouse_delta(&self, _dx: i32, _dy: i32) -> Result<(), String> {
+        Ok(())
+    }
     fn type_text(&self, text: &str, enter: bool) -> Result<(), String>;
 
     // -- OS & App automation -------------------------------------------------
@@ -439,6 +442,11 @@ pub trait PlatformBackend: Send + Sync {
     }
     fn run_app_menu(&self, application: &str, path: &[String]) -> Result<(), String>;
     fn foreground_app_id(&self) -> Option<String>;
+    /// Probe whether the OS native Alt+Tab / Cmd+Tab app switcher currently has focus.
+    /// Returns `None` on platforms or test mocks that cannot probe it.
+    fn is_app_switcher_open(&self) -> Option<bool> {
+        None
+    }
     fn focus_chat_input(&self) -> Result<bool, String>;
     /// Read-only geometry of the focused text field / caret / window (see [`InputAnchor`]).
     fn focused_input_anchor(&self) -> InputAnchor {
@@ -543,6 +551,14 @@ pub trait PlatformBackend: Send + Sync {
     /// microphone. `None` when the platform cannot tell; the take then waits a fixed lead-in.
     fn audio_recognizer_listening(&self) -> Option<bool> {
         None
+    }
+    /// Delay (ms) between switching the system default input device and sending the recognition
+    /// trigger hotkey. On macOS, changing `kAudioHardwarePropertyDefaultInputDevice` triggers a
+    /// ~300 ms debounced route-change callback in IMEs such as DoubaoIme; firing the hotkey before
+    /// that settles causes the IME to tear down and rebuild its capture session mid-utterance.
+    /// Returns `0` when no default-input switch occurred or on platforms that do not need it.
+    fn audio_post_switch_trigger_delay_ms(&self) -> u64 {
+        0
     }
     /// Stop audio playback and return an error if restoring the system default microphone failed.
     fn audio_stop_checked(&self) -> Result<(), String> {

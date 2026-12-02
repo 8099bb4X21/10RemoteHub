@@ -67,7 +67,53 @@ mod native {
         Some(std::path::Path::new(&home).join("Library/Application Support/RemoteHub"))
     }
 
-    /// `logs/ble-system.log`: link and control traffic only, never audio.
+    /// Audio notifications per second for `ble-system.log`: how many, bytes, whether a take was
+    /// decoding them, and max inter-packet gap (ms) to surface BLE RF loss/stalls directly.
+    #[derive(Default)]
+    struct AudioTally {
+        since: Option<Instant>,
+        last_at: Option<Instant>,
+        notes: u32,
+        bytes: usize,
+        in_take: u32,
+        max_gap_ms: u64,
+    }
+
+    impl AudioTally {
+        fn note(&mut self, len: usize, taking: bool) {
+            let now = Instant::now();
+            self.since.get_or_insert(now);
+            if let Some(prev) = self.last_at {
+                let gap = now.saturating_duration_since(prev).as_millis() as u64;
+                if gap > self.max_gap_ms {
+                    self.max_gap_ms = gap;
+                }
+            }
+            self.last_at = Some(now);
+            self.notes += 1;
+            self.bytes += len;
+            if taking {
+                self.in_take += 1;
+            }
+        }
+
+        fn flush(&mut self, force: bool) -> Option<String> {
+            let due = self
+                .since
+                .is_some_and(|t| force || t.elapsed() >= Duration::from_secs(1));
+            if !due || self.notes == 0 {
+                return None;
+            }
+            let line = format!(
+                "audio {} notes {} B in take {} (max_gap {} ms)",
+                self.notes, self.bytes, self.in_take, self.max_gap_ms
+            );
+            *self = Self::default();
+            Some(line)
+        }
+    }
+
+    /// `logs/ble-system.log`: link, control traffic, and per-second audio counts (never raw audio).
     fn diag(line: &str) {
         let Some(base) = app_support() else {
             return;
@@ -126,6 +172,7 @@ mod native {
         let mut native: Option<NativeLink> = None;
         let mut last_wanted: Option<(u16, u16)> = None;
         let mut last_tick = Instant::now();
+        let mut audio_tally = AudioTally::default();
         loop {
             let wait = if link.is_connected() { TICK } else { IDLE_WAIT };
             let step = match rx.recv_timeout(wait) {
@@ -136,12 +183,28 @@ mod native {
                         diag(&format!("ready: {ready}"));
                         link.on_ready(&ready)
                     }
-                    KIND_GONE => link.on_gone(),
+                    KIND_GONE => {
+                        if let Some(line) = audio_tally.flush(true) {
+                            diag(&line);
+                        }
+                        link.on_gone()
+                    }
                     KIND_CTL => {
+                        if bytes.first() == Some(&0x00) {
+                            if let Some(line) = audio_tally.flush(true) {
+                                diag(&line);
+                            }
+                        }
                         diag(&format!("ctl {}", hex(&bytes)));
                         link.on_ctl(&bytes)
                     }
-                    KIND_AUDIO => link.on_audio(&bytes),
+                    KIND_AUDIO => {
+                        audio_tally.note(bytes.len(), link.taking());
+                        if let Some(line) = audio_tally.flush(false) {
+                            diag(&line);
+                        }
+                        link.on_audio(&bytes)
+                    }
                     KIND_PNP => {
                         diag(&format!("pnp {}", hex(&bytes)));
                         link.on_pnp(&bytes)
@@ -219,6 +282,9 @@ mod native {
             let mut step = step;
             if last_tick.elapsed() >= TICK {
                 last_tick = Instant::now();
+                if let Some(line) = audio_tally.flush(false) {
+                    diag(&line);
+                }
                 let t = link.tick(epoch.elapsed().as_millis() as u64);
                 step.writes.extend(t.writes);
                 step.events.extend(t.events);

@@ -75,7 +75,9 @@ import { HudOverlay } from "./components/HudOverlay";
 import { HoverTipLayer } from "./components/HoverTip";
 import { Inspector } from "./components/Inspector";
 import { aiRequest, diagnosticText, remoteKindOf } from "./enrollment";
+import { MouseMoveEditor } from "./components/MouseMoveEditor";
 import { NineKeyEditor } from "./components/NineKeyEditor";
+import { type MouseMoveBindings, initialMouseMoveBindings } from "./mouseMove";
 import { type NineKeyBindings, initialBindings, shareBindings } from "./nineKey";
 import {
   evaluateOnboardingInitialStep,
@@ -314,6 +316,14 @@ export default function App() {
     null
   );
   const [nineKeyPick, setNineKeyPick] = useState<{ id: string; seq: number } | null>(null);
+  // Mouse Move Mode key registration: photo clicks pick control keys while open.
+  const [mouseMoveEdit, setMouseMoveEdit] = useState<{
+    gesture: GestureSlot;
+    openerId: string;
+    openerName: string;
+    initial: MouseMoveBindings;
+  } | null>(null);
+  const [mouseMovePick, setMouseMovePick] = useState<{ id: string; seq: number } | null>(null);
   // v0.3.1 `confirm_text_saved`: never drop an unsaved text action silently when leaving a key.
   const pendingTextRef = useRef<{ save: () => void } | null>(null);
   const setPendingText = useCallback((pending: { save: () => void } | null) => {
@@ -686,12 +696,16 @@ export default function App() {
     );
   }, [activeProfile, selectedBtnId]);
 
-  // Reset invalid editingLayerId when switching profiles/remotes
+  // Reset invalid editingLayerId and active key-registration panels when switching profiles/remotes
   useEffect(() => {
     if (editingLayerId && activeProfile && !activeProfile.app_layers.some((l) => l.id === editingLayerId)) {
       setEditingLayerId("");
     }
     setEditMode(false);
+    setNineKeyEdit(null);
+    setNineKeyPick(null);
+    setMouseMoveEdit(null);
+    setMouseMovePick(null);
   }, [activeRemote?.id, activeProfile?.id, editingLayerId, activeProfile]);
 
   const persistLibrary = async (
@@ -876,6 +890,46 @@ export default function App() {
       }),
     };
     await persistLibrary(next, `「${selectedBtn.name}」→ 九键输入，键位已保存（全方案共用）`, true);
+  };
+
+  /** Save Mouse Move Mode bindings directly onto the chosen button & gesture. */
+  const handleSaveMouseMove = async (
+    gesture: GestureSlot,
+    openerId: string,
+    bindings: MouseMoveBindings
+  ) => {
+    if (!library || !activeRemote || !activeProfile) return;
+    const opener = activeProfile.buttons.find((b) => b.id === openerId);
+    if (!opener) return;
+    const action: ActionData = { kind: "mouse_move", spec: { bindings } };
+    const field =
+      gesture === "single" ? "action" : gesture === "double" ? "double_action" : "long_action";
+    const gestureText = gesture === "single" ? "单击" : gesture === "double" ? "双击" : "长按";
+    await updateActiveProfile(
+      (p) => {
+        if (editingLayer) {
+          return {
+            ...p,
+            app_layers: p.app_layers.map((l) =>
+              l.id !== editingLayer.id
+                ? l
+                : {
+                    ...l,
+                    overrides: {
+                      ...l.overrides,
+                      [openerId]: { ...(l.overrides[openerId] ?? {}), [gesture]: action },
+                    },
+                  }
+            ),
+          };
+        }
+        return {
+          ...p,
+          buttons: p.buttons.map((b) => (b.id === openerId ? { ...b, [field]: action } : b)),
+        };
+      },
+      `「${opener.name}」${gestureText} → 鼠标移动模式，控制键已保存`
+    );
   };
 
   const handleClearAction = async (gesture: GestureSlot) => {
@@ -2360,12 +2414,16 @@ export default function App() {
                 onSelect={(id) =>
                   nineKeyEdit
                     ? setNineKeyPick((prev) => ({ id, seq: (prev?.seq ?? 0) + 1 }))
-                    : guardUnsavedText(() => setSelectedBtnId(id))
+                    : mouseMoveEdit
+                      ? setMouseMovePick((prev) => ({ id, seq: (prev?.seq ?? 0) + 1 }))
+                      : guardUnsavedText(() => setSelectedBtnId(id))
                 }
                 onActivate={(id) =>
                   nineKeyEdit
                     ? setNineKeyPick((prev) => ({ id, seq: (prev?.seq ?? 0) + 1 }))
-                    : guardUnsavedText(() => setSelectedBtnId(id))
+                    : mouseMoveEdit
+                      ? setMouseMovePick((prev) => ({ id, seq: (prev?.seq ?? 0) + 1 }))
+                      : guardUnsavedText(() => setSelectedBtnId(id))
                 }
                 onRegionDragged={(rect) => {
                   if (!selectedBtn) return;
@@ -2391,6 +2449,20 @@ export default function App() {
                   const gesture = nineKeyEdit.gesture;
                   setNineKeyEdit(null);
                   void handleSaveNineKey(gesture, bindings);
+                }}
+              />
+            ) : mouseMoveEdit ? (
+              <MouseMoveEditor
+                buttons={activeProfile.buttons}
+                openerId={mouseMoveEdit.openerId}
+                openerName={mouseMoveEdit.openerName}
+                initial={mouseMoveEdit.initial}
+                pick={mouseMovePick}
+                onCancel={() => setMouseMoveEdit(null)}
+                onSave={(bindings) => {
+                  const { gesture, openerId } = mouseMoveEdit;
+                  setMouseMoveEdit(null);
+                  void handleSaveMouseMove(gesture, openerId, bindings);
                 }}
               />
             ) : (
@@ -2427,6 +2499,29 @@ export default function App() {
                 setNineKeyEdit({
                   gesture: selectedGesture,
                   initial: initialBindings(activeProfile.buttons, saved),
+                });
+              }}
+              onOpenMouseMove={() => {
+                if (!selectedBtn) return;
+                const current = editingLayer
+                  ? editingLayer.overrides[selectedBtn.id]?.[selectedGesture]
+                  : selectedGesture === "single"
+                    ? selectedBtn.action
+                    : selectedGesture === "double"
+                      ? selectedBtn.double_action
+                      : selectedBtn.long_action;
+                const saved =
+                  current?.kind === "mouse_move"
+                    ? current.spec
+                    : activeProfile.buttons
+                        .flatMap((b) => [b.action, b.double_action, b.long_action])
+                        .find((a) => a.kind === "mouse_move" && a.spec)?.spec;
+                setMouseMovePick(null);
+                setMouseMoveEdit({
+                  gesture: selectedGesture,
+                  openerId: selectedBtn.id,
+                  openerName: selectedBtn.name,
+                  initial: initialMouseMoveBindings(activeProfile.buttons, saved, selectedBtn.id),
                 });
               }}
               onAssignAction={(g, act) => void handleAssignAction(g, act)}

@@ -791,6 +791,7 @@ fn hud_kind(snap: &HudSnapshot) -> &'static str {
         HudSnapshot::CheatSheet { .. } => "cheat_sheet",
         HudSnapshot::AppSwitcher => "app_switcher",
         HudSnapshot::VoiceStatus { .. } => "voice_status",
+        HudSnapshot::MouseMove { .. } => "mouse_move",
         HudSnapshot::Toast { .. } => "toast",
     }
 }
@@ -802,6 +803,7 @@ fn hud_kind_from_str(kind: &str) -> &'static str {
         "cheat_sheet" => "cheat_sheet",
         "app_switcher" => "app_switcher",
         "voice_status" => "voice_status",
+        "mouse_move" => "mouse_move",
         "toast" => "toast",
         _ => "",
     }
@@ -814,6 +816,7 @@ fn default_hud_size(kind: &str) -> (f64, f64) {
         "nine_key" => (480.0, 180.0),
         "app_switcher" => (460.0, 120.0),
         "voice_status" => (300.0, 96.0),
+        "mouse_move" => (340.0, 118.0),
         _ => (460.0, 90.0),
     }
 }
@@ -3780,23 +3783,48 @@ fn run_desktop(config_dir_override: Option<PathBuf>, start_hidden: bool, _mappin
             let _ = thread::Builder::new()
                 .name("remotehub-tick".to_string())
                 .spawn(move || {
-                    let mut step = 0u64;
+                    let mut last_fg_poll_ms = 0u64;
                     while !stop_tick.load(Ordering::Relaxed) {
                         let now_ms = epoch_tick.elapsed().as_millis() as u64;
-                        if step % 10 == 0 {
+                        if last_fg_poll_ms == 0 || now_ms.saturating_sub(last_fg_poll_ms) >= 400 {
+                            last_fg_poll_ms = now_ms;
                             let fg = plat_tick.foreground_app_id();
                             eng_tick
                                 .lock()
                                 .unwrap()
                                 .update_foreground_app_with_platform(fg, plat_tick.as_ref());
                         }
-                        let (voice_cmd, vgen, target, notes) = {
+                        let (voice_cmd, vgen, target, notes, busy, last_session, fast_tick) = {
                             let mut eng = eng_tick.lock_ok();
                             let (vc, ns) = eng.tick(now_ms, plat_tick.as_ref());
                             let force_stop = eng.take_pending_collector_voice_stop();
                             let cmd = if force_stop { Some(false) } else { vc };
-                            (cmd, eng.voice_generation(), active_voice_target(&eng), ns)
+                            let pcm_stats = eng.last_voice_take_stats().map(|s| {
+                                format!(
+                                    " raw_rms={} raw_dc={} out_rms={} out_peak={} clipped={}",
+                                    s.raw_rms, s.raw_dc, s.out_rms, s.out_peak, s.clipped
+                                )
+                            }).unwrap_or_default();
+                            let last_session = eng.diagnostics.snapshot().into_iter().rev().find_map(|d| match d {
+                                DiagnosticEvent::VoiceSession { frames, gaps, decode_drops, output_drops, .. } => {
+                                    Some(format!(
+                                        "frames={frames} gaps={gaps} decode_drops={decode_drops} output_drops={output_drops}{pcm_stats}"
+                                    ))
+                                }
+                                _ => None,
+                            });
+                            let fast = eng.needs_fast_tick();
+                            (cmd, eng.voice_generation(), active_voice_target(&eng), ns, eng.voice_busy(), last_session, fast)
                         };
+                        #[cfg(any(target_os = "macos", target_os = "windows"))]
+                        {
+                            let stopped = notes
+                                .iter()
+                                .any(|n| matches!(n, UiNotification::VoiceActive { active: false }));
+                            if stopped {
+                                trace_system_ble_voice(now_ms, VoiceTraceKind::Other, busy, voice_cmd, last_session);
+                            }
+                        }
                         if let Some(active) = voice_cmd {
                             dispatch_voice_command(&vgate_tick, vgen, active, || {
                                 if !active || target == VoiceTarget::Usb0416 {
@@ -3811,8 +3839,7 @@ fn run_desktop(config_dir_override: Option<PathBuf>, start_hidden: bool, _mappin
                             });
                         }
                         emit_notifications(&app_tick, notes);
-                        step = step.wrapping_add(1);
-                        thread::sleep(Duration::from_millis(40));
+                        thread::sleep(Duration::from_millis(if fast_tick { 16 } else { 40 }));
                     }
                 });
 

@@ -145,6 +145,33 @@ pub fn mac_modifier_flag(name: &str) -> u64 {
     }
 }
 
+/// Bitmask index for each tracked held modifier key (`send_keys` -> `tap_keys` inheritance).
+pub fn mac_modifier_bit(name: &str) -> u32 {
+    match name {
+        "shift" => 1 << 0,
+        "ctrl" => 1 << 1,
+        "alt" => 1 << 2,
+        "cmd" => 1 << 3,
+        "rshift" => 1 << 4,
+        "rctrl" => 1 << 5,
+        "ralt" => 1 << 6,
+        "rcmd" => 1 << 7,
+        _ => 0,
+    }
+}
+
+/// Convert a bitmask of held modifiers into the exact CoreGraphics `CGEventFlags` mask.
+pub fn mac_flags_from_held_bits(bits: u32) -> u64 {
+    const NAMES: [&str; 8] = ["shift", "ctrl", "alt", "cmd", "rshift", "rctrl", "ralt", "rcmd"];
+    let mut flags = 0u64;
+    for (idx, name) in NAMES.iter().enumerate() {
+        if (bits & (1u32 << idx)) != 0 {
+            flags |= mac_modifier_flag(name);
+        }
+    }
+    flags
+}
+
 /// Event order and flags for pressing (in order) or releasing (in reverse order) `keys`: every
 /// event carries exactly the modifiers held after it, like real hardware. A released modifier's
 /// own flag is cleared on its key-up; keeping it set makes apps that watch modifier state
@@ -181,12 +208,29 @@ mod native {
     use super::*;
     use std::ffi::c_void;
     use std::ptr;
+    use std::sync::Mutex;
+    use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+    use std::time::{Duration, Instant};
 
     #[repr(C)]
     #[derive(Clone, Copy)]
     struct CGPoint {
         x: f64,
         y: f64,
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct CGSize {
+        width: f64,
+        height: f64,
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct CGRect {
+        origin: CGPoint,
+        size: CGSize,
     }
 
     const K_CG_HID_EVENT_TAP: u32 = 0;
@@ -196,14 +240,32 @@ mod native {
     const K_CG_EVENT_LEFT_MOUSE_UP: u32 = 2;
     const K_CG_EVENT_RIGHT_MOUSE_DOWN: u32 = 3;
     const K_CG_EVENT_RIGHT_MOUSE_UP: u32 = 4;
+    const K_CG_EVENT_MOUSE_MOVED: u32 = 5;
+    const K_CG_EVENT_LEFT_MOUSE_DRAGGED: u32 = 6;
     const K_CG_EVENT_OTHER_MOUSE_DOWN: u32 = 25;
     const K_CG_EVENT_OTHER_MOUSE_UP: u32 = 26;
     const K_CG_MOUSE_EVENT_CLICK_STATE: u32 = 1;
+    const K_CG_MOUSE_EVENT_DELTA_X: u32 = 4;
+    const K_CG_MOUSE_EVENT_DELTA_Y: u32 = 5;
+
+    static LEFT_HELD: AtomicBool = AtomicBool::new(false);
+    static LAST_LEFT_CLICK: Mutex<Option<(Instant, CGPoint, i64)>> = Mutex::new(None);
+    /// Modifiers currently held via `send_keys(..., true)` (e.g. App Switcher `cmd`, Hold/Latch
+    /// modifiers), so subsequent `tap_keys(["tab"])` / `tap_keys(["shift", "tab"])` /
+    /// `tap_keys(["esc"])` inherit the held modifier flags instead of clearing them to 0!
+    static HELD_MOD_BITS: AtomicU32 = AtomicU32::new(0);
+    static LAST_MOD_DOWN: Mutex<Option<Instant>> = Mutex::new(None);
 
     #[link(name = "CoreGraphics", kind = "framework")]
     unsafe extern "C" {
         fn CGEventCreate(source: *const c_void) -> *mut c_void;
         fn CGEventGetLocation(event: *const c_void) -> CGPoint;
+        fn CGGetActiveDisplayList(
+            max_displays: u32,
+            active_displays: *mut u32,
+            display_count: *mut u32,
+        ) -> i32;
+        fn CGDisplayBounds(display: u32) -> CGRect;
         fn CGEventCreateKeyboardEvent(
             source: *const c_void,
             virtual_key: u16,
@@ -241,8 +303,16 @@ mod native {
 
     /// Press or release `keys` with hardware-like flags (see [`key_event_sequence`]).
     pub fn send_keys(keys: &[String], down: bool) -> Result<(), String> {
-        for (k, held) in key_event_sequence(keys, down) {
+        for (k, _) in key_event_sequence(keys, down) {
             let vk = mac_vk_code(k).ok_or_else(|| format!("macOS 不支持此按键：{k}"))?;
+            let bit = mac_modifier_bit(k);
+            let cur = HELD_MOD_BITS.load(Ordering::SeqCst);
+            let next_bits = if bit != 0 {
+                if down { cur | bit } else { cur & !bit }
+            } else {
+                cur
+            };
+            let held = mac_flags_from_held_bits(next_bits);
             unsafe {
                 let ev = CGEventCreateKeyboardEvent(ptr::null(), vk, down);
                 if ev.is_null() {
@@ -252,12 +322,23 @@ mod native {
                 CGEventPost(K_CG_HID_EVENT_TAP, ev);
                 CFRelease(ev);
             }
+            if bit != 0 {
+                if down {
+                    HELD_MOD_BITS.fetch_or(bit, Ordering::SeqCst);
+                    if let Ok(mut guard) = LAST_MOD_DOWN.lock() {
+                        *guard = Some(Instant::now());
+                    }
+                } else {
+                    HELD_MOD_BITS.fetch_and(!bit, Ordering::SeqCst);
+                }
+            }
         }
         Ok(())
     }
 
     pub fn tap_keys(keys: &[String]) -> Result<(), String> {
-        let mut flags = 0u64;
+        let held_flags = mac_flags_from_held_bits(HELD_MOD_BITS.load(Ordering::SeqCst));
+        let mut flags = held_flags;
         let mut main_keys = Vec::new();
         for k in keys {
             let f = mac_modifier_flag(k);
@@ -270,8 +351,21 @@ mod native {
         if main_keys.is_empty() {
             // Modifier-only tap (e.g. voice trigger chord `["alt"]`)
             send_keys(keys, true)?;
-            std::thread::sleep(std::time::Duration::from_millis(25));
+            std::thread::sleep(Duration::from_millis(25));
             return send_keys(keys, false);
+        }
+        // When a modifier was just pressed (e.g. App Switcher Cmd down -> Tab), give WindowServer
+        // ~65 ms to latch the modifier state before tapping the main key, matching v0.3.2.
+        if held_flags != 0 {
+            if let Ok(guard) = LAST_MOD_DOWN.lock() {
+                if let Some(at) = *guard {
+                    let elapsed = at.elapsed();
+                    let min_gap = Duration::from_millis(65);
+                    if elapsed < min_gap {
+                        std::thread::sleep(min_gap - elapsed);
+                    }
+                }
+            }
         }
         for mk in main_keys {
             let vk = mac_vk_code(mk).ok_or_else(|| format!("macOS 不支持此按键：{mk}"))?;
@@ -290,6 +384,9 @@ mod native {
                 CGEventSetFlags(down, flags);
                 CGEventSetFlags(up, flags);
                 CGEventPost(K_CG_HID_EVENT_TAP, down);
+                if held_flags != 0 {
+                    std::thread::sleep(Duration::from_millis(25));
+                }
                 CGEventPost(K_CG_HID_EVENT_TAP, up);
                 CFRelease(down);
                 CFRelease(up);
@@ -360,7 +457,49 @@ mod native {
         }
     }
 
+    fn clamp_to_active_displays(target: CGPoint) -> CGPoint {
+        let mut displays = [0u32; 16];
+        let mut count = 0u32;
+        let rc = unsafe {
+            CGGetActiveDisplayList(
+                displays.len() as u32,
+                displays.as_mut_ptr(),
+                &mut count,
+            )
+        };
+        if rc != 0 || count == 0 {
+            return target;
+        }
+        let n = (count as usize).min(displays.len());
+        let mut best = target;
+        let mut best_dist_sq = f64::INFINITY;
+        for &d in &displays[..n] {
+            let rect = unsafe { CGDisplayBounds(d) };
+            if rect.size.width <= 0.0 || rect.size.height <= 0.0 {
+                continue;
+            }
+            let min_x = rect.origin.x;
+            let max_x = rect.origin.x + (rect.size.width - 1.0).max(0.0);
+            let min_y = rect.origin.y;
+            let max_y = rect.origin.y + (rect.size.height - 1.0).max(0.0);
+            let cx = target.x.clamp(min_x, max_x);
+            let cy = target.y.clamp(min_y, max_y);
+            let dx = target.x - cx;
+            let dy = target.y - cy;
+            let dist_sq = dx * dx + dy * dy;
+            if dist_sq == 0.0 {
+                return target;
+            }
+            if dist_sq < best_dist_sq {
+                best_dist_sq = dist_sq;
+                best = CGPoint { x: cx, y: cy };
+            }
+        }
+        best
+    }
+
     pub fn mouse_button(button: MouseAction, down: bool) -> Result<(), String> {
+        let is_left = matches!(button, MouseAction::Left | MouseAction::LeftDouble);
         let (ev_type, btn_num) = match (button, down) {
             (MouseAction::Left | MouseAction::LeftDouble, true) => (K_CG_EVENT_LEFT_MOUSE_DOWN, 0),
             (MouseAction::Left | MouseAction::LeftDouble, false) => (K_CG_EVENT_LEFT_MOUSE_UP, 0),
@@ -370,11 +509,73 @@ mod native {
             (MouseAction::Middle, false) => (K_CG_EVENT_OTHER_MOUSE_UP, 2),
         };
         let pos = current_mouse_pos();
+        let click_state = if is_left {
+            let mut guard = LAST_LEFT_CLICK.lock().unwrap_or_else(|e| e.into_inner());
+            let now = Instant::now();
+            if down {
+                let next = match *guard {
+                    Some((prev_at, prev_pos, prev_count))
+                        if now.duration_since(prev_at) <= Duration::from_millis(450)
+                            && (pos.x - prev_pos.x).hypot(pos.y - prev_pos.y) <= 8.0 =>
+                    {
+                        (prev_count + 1).min(3)
+                    }
+                    _ => 1,
+                };
+                *guard = Some((now, pos, next));
+                Some(next)
+            } else {
+                let count = match *guard {
+                    Some((_, _, prev_count)) => {
+                        *guard = Some((now, pos, prev_count));
+                        prev_count
+                    }
+                    None => 1,
+                };
+                Some(count)
+            }
+        } else {
+            None
+        };
         unsafe {
             let ev = CGEventCreateMouseEvent(ptr::null(), ev_type, pos, btn_num);
             if ev.is_null() {
                 return Err("无法发送鼠标事件".to_string());
             }
+            if let Some(cs) = click_state {
+                CGEventSetIntegerValueField(ev, K_CG_MOUSE_EVENT_CLICK_STATE, cs);
+            }
+            CGEventPost(K_CG_HID_EVENT_TAP, ev);
+            CFRelease(ev);
+        }
+        if is_left {
+            LEFT_HELD.store(down, Ordering::SeqCst);
+        }
+        Ok(())
+    }
+
+    pub fn move_mouse_delta(dx: i32, dy: i32) -> Result<(), String> {
+        if dx == 0 && dy == 0 {
+            return Ok(());
+        }
+        let cur = current_mouse_pos();
+        let next = clamp_to_active_displays(CGPoint {
+            x: cur.x + f64::from(dx),
+            y: cur.y + f64::from(dy),
+        });
+        let dragging = LEFT_HELD.load(Ordering::SeqCst);
+        let ev_type = if dragging {
+            K_CG_EVENT_LEFT_MOUSE_DRAGGED
+        } else {
+            K_CG_EVENT_MOUSE_MOVED
+        };
+        unsafe {
+            let ev = CGEventCreateMouseEvent(ptr::null(), ev_type, next, 0);
+            if ev.is_null() {
+                return Err("无法发送鼠标移动事件".to_string());
+            }
+            CGEventSetIntegerValueField(ev, K_CG_MOUSE_EVENT_DELTA_X, i64::from(dx));
+            CGEventSetIntegerValueField(ev, K_CG_MOUSE_EVENT_DELTA_Y, i64::from(dy));
             CGEventPost(K_CG_HID_EVENT_TAP, ev);
             CFRelease(ev);
         }
@@ -382,6 +583,10 @@ mod native {
     }
 
     pub fn mouse_double_click() -> Result<(), String> {
+        LEFT_HELD.store(false, Ordering::SeqCst);
+        if let Ok(mut guard) = LAST_LEFT_CLICK.lock() {
+            *guard = None;
+        }
         let pos = current_mouse_pos();
         unsafe {
             for click_state in [1i64, 2i64] {
@@ -724,6 +929,18 @@ pub fn cg_mouse_double_click() -> Result<(), String> {
     }
 }
 
+pub fn cg_move_mouse_delta(dx: i32, dy: i32) -> Result<(), String> {
+    #[cfg(target_os = "macos")]
+    {
+        native::move_mouse_delta(dx, dy)
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = (dx, dy);
+        Err("仅支持 macOS".to_string())
+    }
+}
+
 pub fn cg_type_text(text: &str, enter: bool) -> Result<(), String> {
     #[cfg(target_os = "macos")]
     {
@@ -785,5 +1002,19 @@ mod tests {
         let seq = key_event_sequence(&both, false);
         assert_eq!(seq[0], ("ralt", mac_modifier_flag("alt")));
         assert_eq!(seq[1], ("alt", 0));
+    }
+
+    #[test]
+    fn held_modifier_bits_reconstruct_flags_for_app_switcher_and_holds() {
+        let cmd_bit = mac_modifier_bit("cmd");
+        let shift_bit = mac_modifier_bit("shift");
+        assert_ne!(cmd_bit, 0);
+        assert_eq!(mac_flags_from_held_bits(0), 0);
+        assert_eq!(mac_flags_from_held_bits(cmd_bit), mac_modifier_flag("cmd"));
+        assert_eq!(
+            mac_flags_from_held_bits(cmd_bit | shift_bit),
+            mac_modifier_flag("cmd") | mac_modifier_flag("shift")
+        );
+        assert_eq!(mac_flags_from_held_bits(cmd_bit & !cmd_bit), 0);
     }
 }

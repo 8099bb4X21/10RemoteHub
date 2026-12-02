@@ -3048,6 +3048,95 @@ body.rh-hud-window {
   transition: width 90ms linear;
 }
 
+/* Mouse Move Mode Floating HUD */
+.hud-mousemove-card {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  min-width: 320px;
+  padding: 11px 14px;
+}
+
+.hud-mousemove-card.is-dragging {
+  border-color: rgba(255, 149, 0, 0.55);
+}
+
+.hud-mousemove-dpad {
+  display: grid;
+  grid-template-columns: repeat(3, 18px);
+  grid-template-rows: repeat(3, 18px);
+  gap: 2px;
+  flex-shrink: 0;
+}
+
+.hud-mm-key {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  border-radius: 5px;
+  font-size: 11px;
+  font-weight: 700;
+  color: var(--ink-muted);
+  background: rgba(120, 120, 128, 0.14);
+  transition: background 80ms ease, color 80ms ease, transform 80ms ease;
+}
+
+.hud-mm-key.is-lit {
+  background: var(--accent);
+  color: #fff;
+  transform: scale(1.08);
+}
+
+.hud-mm-key.is-ok.is-drag {
+  background: #ff9500;
+  color: #fff;
+  transform: scale(1.1);
+}
+
+.hud-mousemove-main {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  min-width: 0;
+}
+
+.hud-mousemove-head {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+}
+
+.hud-mousemove-dot {
+  width: 8px;
+  height: 8px;
+  border-radius: 999px;
+  background: var(--accent);
+  box-shadow: 0 0 0 3px rgba(0, 122, 255, 0.22);
+  flex-shrink: 0;
+}
+
+.hud-mousemove-dot.is-drag {
+  background: #ff9500;
+  box-shadow: 0 0 0 3px rgba(255, 149, 0, 0.26);
+}
+
+.hud-mode-pill.is-drag {
+  background: rgba(255, 149, 0, 0.18);
+  color: #b25c00;
+}
+
+.hud-mousemove-hint {
+  font-size: 11.5px;
+  color: var(--ink-muted);
+  line-height: 1.35;
+}
+
+.hud-mousemove-exit {
+  font-size: 11px;
+  color: var(--ink-subtle, var(--ink-muted));
+  opacity: 0.85;
+}
+
 /* Voice Key Read-Only Summary Card in Inspector */
 .rh-voice-summary-card {
   display: flex;
@@ -3469,6 +3558,14 @@ body.rh-hud-window {
 }
 .rh-ninekey-grid.is-single {
   grid-template-columns: 1fr;
+}
+.rh-mousemove-dpad {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 6px;
+}
+.rh-mousemove-spacer {
+  min-height: 44px;
 }
 .rh-ninekey-slot {
   display: flex;

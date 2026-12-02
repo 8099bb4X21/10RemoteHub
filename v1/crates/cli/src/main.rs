@@ -297,6 +297,7 @@ fn kinds_payload() -> Value {
         {"kind": "text", "name": "输入文本", "gestures": ["tap", "double", "hold"]},
         {"kind": "grid", "name": "九宫格面板", "gestures": ["tap", "double", "hold"]},
         {"kind": "nine_key", "name": "九键输入", "gestures": ["tap", "double", "hold"]},
+        {"kind": "mouse_move", "name": "鼠标移动模式", "gestures": ["tap", "double", "hold"]},
         {"kind": "cheat_sheet", "name": "键位速查浮层", "gestures": ["tap", "double", "hold"]},
         {"kind": "macro", "name": "多步动作链", "gestures": ["tap", "double", "hold"], "max_steps": MAX_MACRO_STEPS},
         {"kind": "cycle_profile", "name": "循环切换方案", "gestures": ["tap", "double", "hold"]},
@@ -629,6 +630,7 @@ fn run(cli: Cli) -> Result<Value, CliErr> {
                                     | Action::Voice
                                     | Action::Grid { .. }
                                     | Action::NineKey { .. }
+                                    | Action::MouseMove { .. }
                                     | Action::CheatSheet
                                     | Action::CycleProfile
                                     | Action::Macro { .. }

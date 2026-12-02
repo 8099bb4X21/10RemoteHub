@@ -107,6 +107,7 @@ export const ACTION_KIND_LABELS: Record<string, string> = {
   ui_element: "界面控件动作",
   app_menu: "应用菜单命令",
   mouse: "鼠标按键",
+  mouse_move: "鼠标移动模式",
   mac_shortcut: "运行快捷指令",
   repeat_single: "连发单击动作",
 };
