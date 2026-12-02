@@ -2,7 +2,7 @@
 
 **把电视盒遥控器、飞鼠或其他实体遥控器，变成 Mac / Windows 上的快捷键面板、九键输入和语音输入入口。**
 
-> 这是 1.0 版（Rust + Tauri 全新重写），目前为测试版 `1.0.0-alpha.55`。上一个正式版是 [0.3.1](https://github.com/yizhixiaoheigou/10RemoteHub/releases/tag/v0.3.1)，其代码保留在 [`v0.3.1` 标签](https://github.com/yizhixiaoheigou/10RemoteHub/tree/v0.3.1)。0.3.x 的配置可直接载入 1.0 并自动迁移。
+> 这是 1.0 版（Rust + Tauri 全新重写），目前为测试版 `1.0.0-alpha.56`。上一个正式版是 [0.3.1](https://github.com/yizhixiaoheigou/10RemoteHub/releases/tag/v0.3.1)，其代码保留在 [`v0.3.1` 标签](https://github.com/yizhixiaoheigou/10RemoteHub/tree/v0.3.1)。0.3.x 的配置可直接载入 1.0 并自动迁移。
 
 ## 你的遥控器属于哪一类
 
@@ -30,6 +30,8 @@
 - **AI 协助**：卡住时点「复制给 AI 的求助」，AI 会按 [v1/SKILL.md](v1/SKILL.md) 判断遥控器类型、一步步找出卡在哪；随包附带命令行工具 `10remotehub-cli`，AI 可以用它安全地读写按键设置。
 
 ## 安装
+
+从 [GitHub Releases](https://github.com/yizhixiaoheigou/10RemoteHub/releases) 下载对应系统的安装包，并核对同页的 `SHA256SUMS.txt`。
 
 | 系统 | 安装包 | 说明 |
 |---|---|---|
@@ -98,7 +100,7 @@
 
 ## 开发
 
-- 架构与各模块职责：[v1/ARCHITECTURE.md](v1/ARCHITECTURE.md)；与 0.3.1 的功能对照：[v1/docs/PARITY-0.3.1.md](v1/docs/PARITY-0.3.1.md)
+- 源码目录与开发导航：[v1/README.md](v1/README.md)；架构与各模块职责：[v1/ARCHITECTURE.md](v1/ARCHITECTURE.md)；与 0.3.1 的功能对照：[v1/docs/PARITY-0.3.1.md](v1/docs/PARITY-0.3.1.md)
 - 遥控器四类与实测状态：[v1/docs/REMOTE-TYPES.md](v1/docs/REMOTE-TYPES.md)；AI 协作与排障步骤：[v1/SKILL.md](v1/SKILL.md)
 - 版本更新记录：[CHANGELOG.md](CHANGELOG.md)
 - 参与开发：[CONTRIBUTING.md](CONTRIBUTING.md)；安全报告：[SECURITY.md](SECURITY.md)

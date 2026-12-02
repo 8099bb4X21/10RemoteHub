@@ -1,5 +1,5 @@
 {
- "version": "1.0.0-alpha.55",
+ "version": "1.0.0-alpha.56",
  "files": [
   {
    "path": ".gitignore",
@@ -8,8 +8,8 @@
   },
   {
    "path": "CHANGELOG.md",
-   "size": 25907,
-   "sha256": "e4c047483379f6966b492145417a960e2d133a3adde1bda9bd3b8dea618a07aa"
+   "size": 26388,
+   "sha256": "66ec6ceaaa51d66c5c17ea60d66c841ea9948c2ebeaa9b1148ff769c2e4dc802"
   },
   {
    "path": "CONTRIBUTING.md",
@@ -23,18 +23,18 @@
   },
   {
    "path": "README.md",
-   "size": 10978,
-   "sha256": "628c0976a7fdea42cb783fd5efce8259d0b58ffeb1157955fd0bd98dfb6178d1"
+   "size": 11191,
+   "sha256": "1dc64f074185e898c90b123ccb3f4da8e5bf41e54a820db1a865a8d2d99072af"
   },
   {
    "path": "SECURITY.md",
-   "size": 1341,
-   "sha256": "1e13d4239c2a90cfdd51380c6ae43cef29ed58072458dcb4910b8aaf1480395f"
+   "size": 1350,
+   "sha256": "1119e264d4c539fd4253ea4e27e786bc6a1ced60a289dd3de0fd537c43442d38"
   },
   {
    "path": "SKILL.md",
-   "size": 11060,
-   "sha256": "0af1ffd79b6c73635eec9b5c35690cd08c16f708eb8ed9fac72772686cd63074"
+   "size": 576,
+   "sha256": "b7dce607e6bcb549585e638cd93e8215b0d6f201577a552107f592c610077996"
   },
   {
    "path": "v1/.gitignore",
@@ -49,17 +49,17 @@
   {
    "path": "v1/Cargo.lock",
    "size": 25023,
-   "sha256": "9d398408525173336872a010b74408ef3c69948c60cbbd65e5aef3bcb47fdf58"
+   "sha256": "3d1fb1a24f4f8d6934179e8ad3939e6f928650461c92df329033110f3578014f"
   },
   {
    "path": "v1/Cargo.toml",
    "size": 799,
-   "sha256": "c83fa168d764b32b647f96c05611c549f8734df5b9c1845bef220b47cdab3854"
+   "sha256": "b512ffd4f55d0031da51273b51c3547b3997d2b73e8a395ab6ce5e6245850570"
   },
   {
    "path": "v1/README.md",
-   "size": 5322,
-   "sha256": "dfa5acf4143ea5c9d61f09b8402455bab62788d03de3a113a60b303733f40cb8"
+   "size": 2593,
+   "sha256": "dd3c2340226b078697df77936d798861787618232cad2c2d2194751f843c68fb"
   },
   {
    "path": "v1/SKILL.md",
@@ -174,7 +174,7 @@
   {
    "path": "v1/apps/desktop/package.json",
    "size": 572,
-   "sha256": "28c66ca7abf8945449cf9e2f15dd2430e3ab36aa43de41e40ef844495e0a2056"
+   "sha256": "f6edbf5fffcb1b2c757e336970307e5d1b5ff66d58a2c94ff3fe4f09c8f78a3d"
   },
   {
    "path": "v1/apps/desktop/packaging/linux/postinst",
@@ -194,7 +194,7 @@
   {
    "path": "v1/apps/desktop/packaging/macos/build_setup_pkg.sh",
    "size": 12410,
-   "sha256": "902172f7023a2a3871d57a9636e428339a91d4ab7e58ce0a63d0993e5a86aab3"
+   "sha256": "8370d7f3870f8cc73a23219e054e1d3df84413f60fbc7f0934a9d164a019b14f"
   },
   {
    "path": "v1/apps/desktop/packaging/macos/uninstall_macos.sh",
@@ -204,7 +204,7 @@
   {
    "path": "v1/apps/desktop/packaging/windows/build_setup_exe.ps1",
    "size": 6256,
-   "sha256": "bd3d1515a3c8091caba91a7f819f3626649cd2b9464716cb066260585e7364b5"
+   "sha256": "f5e51ee95f450788d53e479ef38b190817142be352d47fc5d5d570f49a70766a"
   },
   {
    "path": "v1/apps/desktop/pnpm-lock.yaml",
@@ -219,12 +219,12 @@
   {
    "path": "v1/apps/desktop/src-tauri/Cargo.lock",
    "size": 125612,
-   "sha256": "46c813955d02efb5262846273ab55043ec4e82dd27e2aca5a2d327a83697b5ce"
+   "sha256": "b2eb550e4c69ca6cd11e7de70cfecc562ecde4eafb3c70740aa5db60c96981bf"
   },
   {
    "path": "v1/apps/desktop/src-tauri/Cargo.toml",
    "size": 1641,
-   "sha256": "514b54cb7e0613b2160eb5a04477f9bd53c56a70e35c71b5fb001716d08ef223"
+   "sha256": "8fe3aed9053482d10facbde6607f81aba1bdc6e8a82ae9380855e9c666404544"
   },
   {
    "path": "v1/apps/desktop/src-tauri/Info.plist",
@@ -609,7 +609,7 @@
   {
    "path": "v1/apps/desktop/src-tauri/tauri.conf.json",
    "size": 2239,
-   "sha256": "d0b7e70331b6b116ca8b92bf4b2f6292129cb55e26ad1db5c8515ac3d2423fcc"
+   "sha256": "bf2636b413d3e21ad76587aa927b52288a147dcbf4292af9786faa5e34630ed9"
   },
   {
    "path": "v1/apps/desktop/src/App.tsx",
@@ -629,7 +629,7 @@
   {
    "path": "v1/apps/desktop/src/__tests__/enrollment.test.ts",
    "size": 5305,
-   "sha256": "bc98535e95d9fd0c92cb4dd12148adad897aaffe9daa2f82c7e46a5fd82a602a"
+   "sha256": "47474eedfcd5fe588c17b77afeb2e8f891b7a0baf7027d843840cf7b22696527"
   },
   {
    "path": "v1/apps/desktop/src/__tests__/learnPacing.test.ts",
@@ -648,18 +648,18 @@
   },
   {
    "path": "v1/apps/desktop/src/__tests__/presentation.test.ts",
-   "size": 5471,
-   "sha256": "0d1df943e018ae67126470e1a6703fc3dbddc0751f20c05dcfda2e49754e9308"
+   "size": 5683,
+   "sha256": "a74c3198b3436e7b8e1fc2917d10011448f156129bc03e1ea6d0809e161035c0"
   },
   {
    "path": "v1/apps/desktop/src/__tests__/shortcutRecorder.test.ts",
-   "size": 3056,
-   "sha256": "bc5f3cebe47fbceffade66fe2035bfd0d66e7ea883f10a81a4ea3302d6208b0c"
+   "size": 3737,
+   "sha256": "13f8690be2ce70e426bacc9c819b84391ea38648fe3eecf7c0fb10f2d9254d09"
   },
   {
    "path": "v1/apps/desktop/src/api.ts",
    "size": 32295,
-   "sha256": "eeb84e00639b6c6e5ad973df57570fcfc27ea29bf01cc48695480108666e2011"
+   "sha256": "54fa78890a510a59eeae4e77494784f3d4dd60c2e2f6e52c0cf771e3de6ff4f3"
   },
   {
    "path": "v1/apps/desktop/src/assets/app-icon.svg",
@@ -743,8 +743,8 @@
   },
   {
    "path": "v1/apps/desktop/src/components/ShortcutRecorder.tsx",
-   "size": 15389,
-   "sha256": "e8b1dbc57f8c9bdeac0632e65c07c9ffaefbfc308c41aa3695f9c8f8e9c17c2e"
+   "size": 16271,
+   "sha256": "9e68b38c4f3e02bd045765410a06692b4f993fb60e8dd6921d163672f55771bd"
   },
   {
    "path": "v1/apps/desktop/src/components/UpdateModal.tsx",
@@ -783,8 +783,8 @@
   },
   {
    "path": "v1/apps/desktop/src/presentation.ts",
-   "size": 31552,
-   "sha256": "0a88205b7bcdb53c28eeaf2a632fcfaba3381ae9822fabcdb8a59b1050fa1bcf"
+   "size": 31785,
+   "sha256": "f9f17b347420a61be32b138d8fc4fb940a657a2364879ffc7b98f8b635a1ef0c"
   },
   {
    "path": "v1/apps/desktop/src/styles.css",
@@ -1338,13 +1338,13 @@
   },
   {
    "path": "v1/docs/COPY-AND-ABLATION.md",
-   "size": 3986,
-   "sha256": "06398e99a374d1f6135003be67c5781fdc615096487d8555209a15526a50f29c"
+   "size": 4116,
+   "sha256": "c24d587b840b603dcdb7b4501057ecc664e216b047da68c7f10ab456a5c2e041"
   },
   {
    "path": "v1/docs/PARITY-0.3.1.md",
    "size": 8272,
-   "sha256": "145711e010674a6aea77d6954dfb9f152287c393e5167cb553c39d827807db42"
+   "sha256": "efb3d05a94b86215170785ca8f1f3ad1309df8b550168348f45e39f1446b7543"
   },
   {
    "path": "v1/docs/REMOTE-TYPES.md",

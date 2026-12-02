@@ -9,7 +9,7 @@
  */
 
 import { useEffect, useRef, useState } from "react";
-import { isMacPlatform } from "../presentation";
+import { isMacPlatform, isWinPlatform } from "../presentation";
 
 export type ModifierToken = "ctrl" | "alt" | "shift" | "cmd";
 export type KeySide = "left" | "right" | "";
@@ -330,13 +330,8 @@ export function ShortcutRecorder({
     const onKeyDown = (e: KeyboardEvent) => {
       e.preventDefault();
       e.stopPropagation();
+      e.stopImmediatePropagation();
       if (e.repeat) return;
-
-      // Pressing bare Escape cancels recording cleanly without committing
-      if (e.code === "Escape" && !e.ctrlKey && !e.altKey && !e.shiftKey && !e.metaKey) {
-        stopRecording();
-        return;
-      }
 
       const parsed = parseShortcutKeyEvent(e, platform);
       if (parsed.kind === "unsupported") {
@@ -359,6 +354,7 @@ export function ShortcutRecorder({
     const onKeyUp = (e: KeyboardEvent) => {
       e.preventDefault();
       e.stopPropagation();
+      e.stopImmediatePropagation();
       if (committedInSessionRef.current) return;
       if (pendingModsRef.current.length === 0) return;
 
@@ -476,6 +472,20 @@ export function ShortcutRecorder({
                 .map((m, i) => formatKeycapToken(m, platform, i === 0 ? liveSide : ""))
                 .join(" + ")}」· 继续按其他键可组成组合键，直接松开即保存`
             : "继续按一个主键（字母 / 数字 / 方向键 / F 键）即可完成录制"}
+        </div>
+      )}
+
+      {recording && (
+        <div className="rh-sr-live-hint">
+          {isWinPlatform(platform)
+            ? allowModifierOnly
+              ? "Esc 可正常录制，取消请点右侧按钮。系统保留的快捷键可能先由 Windows 执行，请换用语音软件支持的其他键。"
+              : "Esc 可正常录制，取消请点右侧按钮。Win+L 等系统快捷键请直接选下方「系统 → 锁屏」等现成动作。"
+            : isMacPlatform(platform)
+              ? allowModifierOnly
+                ? "Esc 可正常录制，取消请点右侧按钮。系统保留的快捷键可能先由 macOS 执行，请换用语音软件支持的其他键。"
+                : "Esc 可正常录制，取消请点右侧按钮。⌘Tab、⌘Space、⌃⌘Q 等系统快捷键请优先选下方现成动作。"
+              : "Esc 可正常录制，取消请点右侧按钮。系统已占用的快捷键可能先由系统执行，请优先选择现成动作。"}
         </div>
       )}
 

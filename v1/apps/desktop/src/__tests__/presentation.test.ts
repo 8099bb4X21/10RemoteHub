@@ -16,6 +16,7 @@ const commons: CommonActionEntry[] = [
   "focus_toolbar",
   "focus_floating",
   "snap_left",
+  "lock_screen",
 ].map((target) => ({ target, name: target }));
 
 const ids = (platform: string) =>
@@ -48,6 +49,11 @@ describe("home palette", () => {
       expect.arrayContaining(["common:focus_next_window", "common:focus_toolbar", "common:focus_floating"])
     );
     expect(ids("windows")).not.toContain("common:focus_toolbar");
+  });
+
+  it("offers the native lock action without learning Win+L", () => {
+    expect(ids("windows")).toContain("common:lock_screen");
+    expect(ids("darwin")).toContain("common:lock_screen");
   });
 
   it("offers same-app window cycling only where it runs (v0.3.1 MAC_ONLY_ACTIONS)", () => {

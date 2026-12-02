@@ -515,7 +515,7 @@ export function actionText(
  * when hovering an action, gesture or control for about a second. */
 const KIND_HINTS: Record<string, string> = {
   none: "这个键还没有动作。从下面选一个，点一下即保存。",
-  shortcut: "点录制框，按下一个键或组合键；松手后自动保存。",
+  shortcut: "点「点击录制」，再按一个键或组合键；Esc 也可以录制，识别到后自动保存。系统保留的快捷键可能先由系统执行。",
   text: "保存后，按遥控器键粘贴到当前光标位置；勾选「输入后自动按回车」可在粘贴后自动发送。",
   macro:
     "按顺序依次执行多步操作（如：聚焦区域 → 翻页，或 粘贴提示词 → 等待 120 ms → 按回车发送）；执行等待期间按返回键可随时中止。",
@@ -552,6 +552,7 @@ const KIND_HINTS: Record<string, string> = {
 };
 
 const WIN_HINTS: Record<string, string> = {
+  shortcut: "点「点击录制」，再按一个键或组合键；Esc 也可以录制。Win+L 不用学习，直接选「系统 → 锁屏」。",
   ui_element: "通过 Windows UI 自动化直接点击界面按钮，或先聚焦到指定滚动/输入区域（推荐放进应用层或动作链）。",
   app_menu: "直接调用目标窗口顶部菜单栏中的命令（兼容传统菜单栏与现代应用菜单），不占用快捷键。",
   hold: "例如按住 Shift 再按方向键选择文字，或按住 Ctrl 配合滚轮缩放；松开遥控器按键即放开。",

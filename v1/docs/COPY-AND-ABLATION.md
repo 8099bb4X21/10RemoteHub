@@ -36,7 +36,7 @@
 
 ### 3. 根本不需要描述 → 彻底黑盒化
 
-以下内容从用户界面和用户文档中彻底删除，由程序静默完成并自检：
+以下内容从用户界面主文案和根 README 的快速操作流程中删除，由程序静默完成并自检；只有适配新硬件或诊断故障时，才在 `REMOTE-TYPES.md`、`SKILL.md` 或技术证据中查阅：
 - `DeviceInterfaceGUIDs` 写入时机、`winusb.inf` 安装、`pnputil` 节点重启与父节点重启；
 - `MI_03` / `MI_04` 分接口绑定策略；
 - Windows DriverStore 蓝牙固件与配置自动搬运、`0BDA:*` 芯片注册；8761B（`0BDA:8771` 类）USB 固件随包内置作兜底（来源与许可见 `crates/ble-hci-direct/firmware/README.md`）；

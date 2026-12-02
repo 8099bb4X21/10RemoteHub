@@ -60,6 +60,34 @@ describe("ShortcutRecorder key parsing & visual labels", () => {
     );
   });
 
+  it("accepts bare Escape and system chords as recordable input", () => {
+    const bareEscape = parseShortcutKeyEvent(
+      {
+        code: "Escape",
+        key: "Escape",
+        altKey: false,
+        ctrlKey: false,
+        shiftKey: false,
+        metaKey: false,
+      },
+      "win32"
+    );
+    expect(bareEscape).toEqual({ kind: "chord", keys: ["esc"], lastSide: "" });
+
+    const winL = parseShortcutKeyEvent(
+      {
+        code: "KeyL",
+        key: "l",
+        altKey: false,
+        ctrlKey: false,
+        shiftKey: false,
+        metaKey: true,
+      },
+      "win32"
+    );
+    expect(winL).toEqual({ kind: "chord", keys: ["cmd", "l"], lastSide: "" });
+  });
+
   it("returns explicit reasons instead of silent failure for unsupported keys", () => {
     const caps = parseShortcutKeyEvent(
       {
