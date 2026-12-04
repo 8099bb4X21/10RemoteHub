@@ -1,7 +1,7 @@
 /* Deterministic USB fixture for v1 native/Capture.c (ported from v0.3.1 desktop/native/tests).
  * No link to libusb, root, launchd or real hardware.
  * Build: clang -std=c11 -I"$(brew --prefix libusb)/include/libusb-1.0" capture_test.c -o /tmp/capture_test
- * Run:   for s in 0 3 5 14 16 17 19 20 21 22 23; do /tmp/capture_test $s || echo FAIL $s; done */
+ * Run:   for s in 0 1 2 3 4 5 6 7 8 9 10 11 12 14 15 16 17 18 19 20 21 22 23 24 25 26; do /tmp/capture_test $s || echo FAIL $s; done */
 #include <libusb.h>
 #include <assert.h>
 #include <fcntl.h>
@@ -15,21 +15,34 @@
 static int scenario, stage, reads, detached, restored, claims, releases, stops, audio, key_reports, remote_ended;
 static int descriptor_reads;
 static int ready_syncs, vendor_sent, idle_attempts, announced, announce_acks, handshake_before_ack, halts_cleared, stalled;
+static int xfda_filler_sent, xfda_release_sent, xfda_late_filler_sent, keepalive_attempts, vendor_requests_out, start_acks_out;
 static double ticks;
 static struct libusb_transfer *pending_transfers[16];
 static int cancel_requested[16], allocations, freed, submitted, cancelled;
 static uid_t fixture_uid(void) { return 0; }
-static pid_t fixture_parent(void) { return reads > 15 ? 1 : 42; }
+static pid_t fixture_parent(void) { return reads > (scenario >= 24 ? 30 : 15) ? 1 : 42; }
 static int fixture_fcntl(int fd, int cmd, ...) { (void)fd; (void)cmd; return 0; }
 static int fixture_clock(clockid_t kind, struct timespec *t) {
-    (void)kind; ticks += scenario == 20 && reads <= 15 ? 20 : scenario == 7 ? 0.3 : scenario == 18 && stage == 3 ? 61 : 0.02;
+    (void)kind;
+    double step = 0.02;
+    if (scenario == 20 && reads <= 15) step = 20;
+    else if (scenario == 7) step = 0.3;
+    else if (scenario == 18 && stage == 3) step = 61;
+    else if (scenario == 24 && audio >= 3) step = 0.2;
+    else if (scenario == 25 && stage >= 1) step = audio < 5 ? 0.22 : 0.2;
+    else if (scenario == 26 && stage == 3 && audio == 0) step = 0.35;
+    ticks += step;
     t->tv_sec = (time_t)ticks; t->tv_nsec = (long)((ticks - t->tv_sec)*1e9); return 0;
 }
 static ssize_t fixture_read(int fd, void *buffer, size_t size) {
     (void)fd; (void)size; reads++;
-    if (reads == 1 && scenario != 14 && scenario != 15 && scenario != 19 && scenario != 20 && scenario != 21) { *(char *)buffer = 'S'; return 1; }
+    if (reads == 1 && scenario != 14 && scenario != 15 && scenario != 19 && scenario != 20 && scenario != 21
+        && scenario != 24 && scenario != 25) {
+        *(char *)buffer = 'S'; return 1;
+    }
     if ((scenario == 3 || scenario == 15) && reads == 2) { *(char *)buffer = 'T'; return 1; }
     if (audio && reads == 5 && scenario < 16) { *(char *)buffer = 'T'; return 1; }
+    if (scenario == 26 && audio >= 2 && reads == 10) { *(char *)buffer = 'T'; return 1; }
     return -1;
 }
 #define main collector_main
@@ -62,7 +75,9 @@ int libusb_get_active_config_descriptor(libusb_device *d, struct libusb_config_d
     (void)d;
     if (scenario == 4) hid_descriptor[7] = 0; // reject zero report length before capture
     for (int i = 0; i < 5; ++i) {
-        endpoints[i].bEndpointAddress = i == 3 ? 0x84 : 0x81 + i;
+        int is_xfda = (scenario == 24 || scenario == 25);
+        endpoints[i].bEndpointAddress = i == 3 ? (is_xfda ? 0x82 : 0x84)
+            : (is_xfda && i == 1) ? 0x85 : (0x81 + i);
         endpoints[i].bmAttributes = 3; endpoints[i].wMaxPacketSize = i == 3 ? 64 : 8;
         interfaces[i].bInterfaceNumber = i; interfaces[i].bInterfaceClass = 3;
         interfaces[i].extra = hid_descriptor; interfaces[i].extra_length = sizeof hid_descriptor;
@@ -71,7 +86,11 @@ int libusb_get_active_config_descriptor(libusb_device *d, struct libusb_config_d
     }
     // Voice IN + OUT must be contiguous.
     endpoints[5] = endpoints[4]; interfaces[4].endpoint = &endpoints[5];
-    endpoints[4].bEndpointAddress = 0x05; endpoints[4].bmAttributes = 2; endpoints[4].wMaxPacketSize = 64;
+    if (scenario == 24 || scenario == 25) {
+        endpoints[4].bEndpointAddress = 0x03; endpoints[4].bmAttributes = 3; endpoints[4].wMaxPacketSize = 64;
+    } else {
+        endpoints[4].bEndpointAddress = 0x05; endpoints[4].bmAttributes = 2; endpoints[4].wMaxPacketSize = 64;
+    }
     interfaces[3].bNumEndpoints = 2;
     configuration.bNumInterfaces = scenario == 1 ? 4 : 5; configuration.interface = groups;
     *out = &configuration; return 0;
@@ -99,16 +118,29 @@ int libusb_control_transfer(libusb_device_handle *h, uint8_t type, uint8_t reque
     if (scenario == 23) return LIBUSB_ERROR_TIMEOUT;
     data[0] = 5; data[1] = 7; return 2;
 }
-int libusb_bulk_transfer(libusb_device_handle *h, unsigned char ep, unsigned char *data, int len, int *count, unsigned int timeout) {
-    (void)h; (void)timeout; assert(ep == 5 && len == 64);
+static int handle_voice_out(unsigned char ep, unsigned char *data, int len, int *count) {
+    assert((ep == 5 || ep == 3) && len == 64);
     // Scenario 20: the receiver answers the ready sync, then every idle sync times out.
     if (scenario == 20 && data[1] == 8 && stage) { idle_attempts++; *count = 0; return LIBUSB_ERROR_TIMEOUT; }
+    // Scenario 25: XFDA400_B keepalive and stop commands time out on interrupt OUT 0x03.
+    if (scenario == 25 && data[1] == 10) { keepalive_attempts++; *count = 0; return LIBUSB_ERROR_TIMEOUT; }
+    if (scenario == 25 && data[1] == 1 && !data[2]) { stage = 0; stops++; *count = 0; return LIBUSB_ERROR_TIMEOUT; }
     if (data[0] == 5) { assert(data[1] == 0 && data[2] == 1 && data[3] == 1); announce_acks++; *count = 64; return 0; }
     if (announced && !announce_acks && data[1] == 0x82) handshake_before_ack = 1;
+    if (data[1] == 0x82 && data[2] == 1) vendor_requests_out++;
+    if (data[1] == 10) keepalive_attempts++;
     if (data[1] == 8) { if (!stage) ready_syncs++; stage = 1; }
-    if (data[1] == 1 && data[2]) stage = 2;
+    if (data[1] == 1 && data[2]) { start_acks_out++; stage = 2; }
     if (data[1] == 1 && !data[2]) { stage = 0; stops++; }
     *count = 64; return 0;
+}
+int libusb_bulk_transfer(libusb_device_handle *h, unsigned char ep, unsigned char *data, int len, int *count, unsigned int timeout) {
+    (void)h; (void)timeout; assert(ep == 5);
+    return handle_voice_out(ep, data, len, count);
+}
+int libusb_interrupt_transfer(libusb_device_handle *h, unsigned char ep, unsigned char *data, int len, int *count, unsigned int timeout) {
+    (void)h; (void)timeout; assert(ep == 3);
+    return handle_voice_out(ep, data, len, count);
 }
 struct libusb_transfer *libusb_alloc_transfer(int packets) {
     assert(packets == 0); allocations++;
@@ -178,6 +210,37 @@ int libusb_handle_events_timeout(libusb_context *ctx, struct timeval *wait) {
             memset(data, 0, 64); data[0] = 1; data[1] = 0x82; data[2] = 3; length = 3; vendor_sent = 1;
         } else if ((scenario == 16 || scenario == 17 || scenario == 19) && t->endpoint == 0x84 && audio == 1 && !remote_ended) {
             memset(data, 0, 64); data[0] = 1; data[1] = 0x86; data[3] = 0x13; length = 4; remote_ended = 1;
+        } else if ((scenario == 24 || scenario == 25) && t->endpoint == 0x82) {
+            // XFDA400_B timeline: 01 82 03 ... 01 press -> NO 01 08 / 01 01 acks -> leading
+            // 0xFFFFFFFF filler -> 3 real audio frames -> silence (>450 ms) -> trailing filler
+            // + late 01 82 03 ... 00 release packet (which must NOT re-trigger a handshake).
+            memset(data, 0, 64);
+            if (!vendor_sent) {
+                data[0] = 1; data[1] = 0x82; data[2] = 3; data[6] = 1; data[8] = 0x78;
+                length = 64; vendor_sent = 1;
+            } else if (stage >= 1 && !xfda_filler_sent) {
+                data[0] = 1; data[1] = 0x81;
+                memset(data + 3, 0xff, 61);
+                length = 64; xfda_filler_sent = 1;
+            } else if (stage >= 1 && audio < (scenario == 25 ? 5 : 3)) {
+                data[0] = 1; data[1] = 0x81; data[46] = (unsigned char)(212 + audio);
+                length = 64; audio++;
+            } else if (stage == 0 && audio == (scenario == 25 ? 5 : 3) && !xfda_late_filler_sent) {
+                data[0] = 1; data[1] = 0x81;
+                memset(data + 3, 0xff, 61);
+                length = 64; xfda_late_filler_sent = 1;
+            } else if (stage == 0 && xfda_late_filler_sent && !xfda_release_sent) {
+                data[0] = 1; data[1] = 0x82; data[2] = 3; data[6] = 0;
+                length = 64; xfda_release_sent = 1;
+            } else continue;
+        } else if (scenario == 26 && t->endpoint == 0x84 && stage) {
+            // XFDAG01_B normal handshake with 0.7 s delay before first audio (must NOT be killed
+            // by the 0.45 s audio gap check while last_audio == 0).
+            memset(data, 0, 64); data[0] = 1;
+            if (stage == 1) { data[1] = 8; data[2] = 1; length = 4; }
+            else if (stage == 2) { data[1] = 1; data[2] = 1; length = 4; stage = 3; }
+            else if (reads < 6) continue;
+            else { data[1] = 0x81; data[46] = (unsigned char)audio; length = 64; audio++; }
         } else if (t->endpoint == 0x84 && stage && !(scenario == 3 && stage == 1)) {
             memset(data, 0, 64); data[0] = 1;
             if (stage == 1) { data[1] = 8; data[2] = 1; length = 4; }
@@ -196,9 +259,9 @@ int main(int argc, char **argv) {
     int rc = collector_main(1, argv);
     if (scenario == 1 || scenario == 4) { assert(rc && !detached && !claims); }
     else if (scenario == 2) { assert(rc && claims == 2 && releases == 2 && restored == 1); }
-    else if (scenario == 5) { assert(rc && claims == 1 && releases == 1 && restored == 1); }
-    // A receiver that never answers is given up after a bounded number of reads and handed back.
-    else if (scenario == 23) { assert(rc && claims == 1 && releases == 1 && restored == 1 && descriptor_reads == DESCRIPTOR_ATTEMPTS); }
+    // Short non-empty HID descriptors are accepted (alpha.58); all-timeout still fails after all 5 interfaces.
+    else if (scenario == 5) { assert(!rc && detached == 1 && claims == 5 && releases == 5 && restored == 1); }
+    else if (scenario == 23) { assert(rc && claims == 5 && releases == 5 && restored == 1 && descriptor_reads == 5 * DESCRIPTOR_ATTEMPTS); }
     else if (scenario == 8 || scenario == 9 || scenario == 10) {
         assert(rc && claims == 5 && releases == 5 && restored == 1);
     }
@@ -219,5 +282,11 @@ int main(int argc, char **argv) {
     if (scenario == 22) assert(detached == 1 && restored == 1 && descriptor_reads == 7 && ready_syncs == 1);
     // An unresponsive receiver is synced ever more rarely, not every 10 s (old: ~ticks / 10).
     if (scenario == 20) { fprintf(stderr, "idle attempts %d over %.0f s\n", idle_attempts, ticks); assert(idle_attempts >= 2 && idle_attempts * 30 < ticks); }
+    // XFDA400_B implicit open sends `01 01 01 00` + immediate `01 0a 54 45`, then 450 ms release gap, trailing filler + late 01 82 03 ... 00 ignored.
+    if (scenario == 24) assert(vendor_requests_out == 1 && start_acks_out == 1 && keepalive_attempts >= 1 && xfda_filler_sent == 1 && audio == 3 && stops == 1 && xfda_late_filler_sent == 1 && xfda_release_sent == 1);
+    // XFDA400_B keepalive/stop timeout on OUT 0x03 never kills the 5-interface session (and backs off keepalive after 1 failure).
+    if (scenario == 25) assert(!rc && vendor_requests_out == 1 && start_acks_out == 1 && keepalive_attempts == 1 && audio == 5 && stops == 1 && xfda_release_sent == 1);
+    // XFDAG01_B normal handshake with delayed first audio (>0.45 s, <2.0 s) still streams.
+    if (scenario == 26) assert(!rc && audio >= 2 && stops == 1);
     return 0;
 }

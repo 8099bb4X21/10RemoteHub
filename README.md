@@ -2,7 +2,7 @@
 
 **把电视盒遥控器、飞鼠或其他实体遥控器，变成 Mac / Windows 上的快捷键面板、九键输入和语音输入入口。**
 
-> 这是 1.0 版（Rust + Tauri 全新重写），目前为测试版 `1.0.0-alpha.58`。上一个正式版是 [0.3.1](https://github.com/yizhixiaoheigou/10RemoteHub/releases/tag/v0.3.1)，其代码保留在 [`v0.3.1` 标签](https://github.com/yizhixiaoheigou/10RemoteHub/tree/v0.3.1)。0.3.x 的配置可直接载入 1.0 并自动迁移。
+> 这是 1.0 版（Rust + Tauri 全新重写），目前为测试版 `1.0.0-alpha.59`。上一个正式版是 [0.3.1](https://github.com/yizhixiaoheigou/10RemoteHub/releases/tag/v0.3.1)，其代码保留在 [`v0.3.1` 标签](https://github.com/yizhixiaoheigou/10RemoteHub/tree/v0.3.1)。0.3.x 的配置可直接载入 1.0 并自动迁移。
 
 ## 你的遥控器属于哪一类
 

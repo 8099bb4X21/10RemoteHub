@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Build unified 10RemoteHub-1.0.0-alpha.58-macos-{arm64|x64}-Setup.pkg
+# Build unified 10RemoteHub-1.0.0-alpha.59-macos-{arm64|x64}-Setup.pkg
 # Usage: build_setup_pkg.sh [OUT_DIR] [arm64|x64]
 # Strictly fails fast if any mandatory component is missing (zero silent skips!).
 # Bundles in a single password prompt (zero paid Apple Team ID required):
@@ -11,7 +11,7 @@
 set -euo pipefail
 export COPYFILE_DISABLE=1
 
-PKG_VERSION="1.0.0-alpha.58"
+PKG_VERSION="1.0.0-alpha.59"
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 V1_DIR="$(cd "${SCRIPT_DIR}/../../../.." && pwd)"
 REPO_ROOT="$(cd "${V1_DIR}/.." && pwd)"

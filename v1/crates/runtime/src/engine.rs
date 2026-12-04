@@ -1154,6 +1154,10 @@ impl RuntimeEngine {
         self.voice.last_take_stats()
     }
 
+    pub fn voice_started_at_ms(&self) -> u64 {
+        self.voice.started_at_ms()
+    }
+
     pub fn set_library_checked(
         &mut self,
         mut lib: RemoteLibrary,

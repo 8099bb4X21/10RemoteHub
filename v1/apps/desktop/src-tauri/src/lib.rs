@@ -515,6 +515,7 @@ fn trace_system_ble_voice(
     busy: bool,
     voice_cmd: Option<bool>,
     stopped_session: Option<String>,
+    take_duration_ms: u64,
 ) {
     let mut lines = Vec::new();
     {
@@ -562,7 +563,9 @@ fn trace_system_ble_voice(
             lines.push(format!("link command active={active} at {at} ms"));
         }
         if let Some(session) = stopped_session {
-            let at = guard.as_ref().map_or(0, |t| now_ms.saturating_sub(t.start_ms));
+            let at = guard
+                .as_ref()
+                .map_or(take_duration_ms, |t| now_ms.saturating_sub(t.start_ms));
             lines.push(format!("take stopped at {at} ms {session}"));
         }
     }
@@ -603,7 +606,7 @@ fn on_system_ble_voice_event(
                 SourceEvent::VoicePcm16k(pcm) => VoiceTraceKind::Pcm(pcm.len()),
                 _ => VoiceTraceKind::Other,
             };
-            let (voice_cmd, vgen, target, notes, busy, last_session) = {
+            let (voice_cmd, vgen, target, notes, busy, last_session, started_at_ms) = {
                 let mut eng = rt.engine.lock_ok();
                 let (vc, ns) =
                     eng.handle_source_event_from(Some(SYSTEM_BLE_SOURCE_ID), ev, now_ms, rt.platform.as_ref());
@@ -615,12 +618,13 @@ fn on_system_ble_voice_event(
                     }
                     _ => None,
                 });
-                (cmd, eng.voice_generation(), active_voice_target(&eng), ns, eng.voice_busy(), last_session)
+                (cmd, eng.voice_generation(), active_voice_target(&eng), ns, eng.voice_busy(), last_session, eng.voice_started_at_ms())
             };
             let stopped = notes
                 .iter()
                 .any(|n| matches!(n, UiNotification::VoiceActive { active: false }));
-            trace_system_ble_voice(now_ms, kind, busy, voice_cmd, stopped.then_some(last_session).flatten());
+            let dur_ms = if started_at_ms > 0 { now_ms.saturating_sub(started_at_ms) } else { 0 };
+            trace_system_ble_voice(now_ms, kind, busy, voice_cmd, stopped.then_some(last_session).flatten(), dur_ms);
             if let (Some(active), Some(vh)) = (voice_cmd, voice) {
                 if !active || target == VoiceTarget::Ble {
                     dispatch_voice_command(&rt.voice_dispatch_gate, vgen, active, || {
@@ -3810,7 +3814,7 @@ fn run_desktop(config_dir_override: Option<PathBuf>, start_hidden: bool, _mappin
                                 .unwrap()
                                 .update_foreground_app_with_platform(fg, plat_tick.as_ref());
                         }
-                        let (voice_cmd, vgen, target, notes, busy, last_session, fast_tick) = {
+                        let (voice_cmd, vgen, target, notes, busy, last_session, fast_tick, started_at_ms) = {
                             let mut eng = eng_tick.lock_ok();
                             let (vc, ns) = eng.tick(now_ms, plat_tick.as_ref());
                             let force_stop = eng.take_pending_collector_voice_stop();
@@ -3830,7 +3834,7 @@ fn run_desktop(config_dir_override: Option<PathBuf>, start_hidden: bool, _mappin
                                 _ => None,
                             });
                             let fast = eng.needs_fast_tick();
-                            (cmd, eng.voice_generation(), active_voice_target(&eng), ns, eng.voice_busy(), last_session, fast)
+                            (cmd, eng.voice_generation(), active_voice_target(&eng), ns, eng.voice_busy(), last_session, fast, eng.voice_started_at_ms())
                         };
                         #[cfg(any(target_os = "macos", target_os = "windows"))]
                         {
@@ -3838,7 +3842,8 @@ fn run_desktop(config_dir_override: Option<PathBuf>, start_hidden: bool, _mappin
                                 .iter()
                                 .any(|n| matches!(n, UiNotification::VoiceActive { active: false }));
                             if stopped {
-                                trace_system_ble_voice(now_ms, VoiceTraceKind::Other, busy, voice_cmd, last_session);
+                                let dur_ms = if started_at_ms > 0 { now_ms.saturating_sub(started_at_ms) } else { 0 };
+                                trace_system_ble_voice(now_ms, VoiceTraceKind::Other, busy, voice_cmd, last_session, dur_ms);
                             }
                         }
                         if let Some(active) = voice_cmd {

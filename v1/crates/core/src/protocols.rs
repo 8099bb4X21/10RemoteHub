@@ -316,7 +316,7 @@ impl Usb0416VoiceSession {
 
     /// Graceful stop frame sent on shutdown if the session was active.
     pub fn stop_frame() -> Vec<u8> {
-        pad_usb_0416_frame(&[0x01, 0x00, 0x00])
+        pad_usb_0416_frame(&[0x01, 0x01, 0x00, 0x00])
     }
 
     fn open_stream(&mut self, now_ms: u64) {
@@ -375,6 +375,9 @@ impl Usb0416VoiceSession {
             if data.len() == 64
                 && matches!(self.phase, Usb0416Phase::HandshakeStep1 | Usb0416Phase::HandshakeStep2)
             {
+                if self.phase == Usb0416Phase::HandshakeStep1 {
+                    ev.commands.push(pad_usb_0416_frame(&[0x01, 0x01, 0x01, 0x00]));
+                }
                 self.open_stream(now_ms);
                 ev.voice = Some(true);
             }
@@ -402,11 +405,12 @@ impl Usb0416VoiceSession {
                 if seq == u32::MAX {
                     return ev;
                 }
-                let restarted = seq == 0 && self.last_seq.is_some();
+                let wrapped_u8 = seq == 0 && self.last_seq == Some(255);
+                let restarted = seq == 0 && self.last_seq.is_some() && !wrapped_u8;
                 if restarted && self.last_seq != Some(0) {
                     self.decoder.reset();
                 }
-                if let Some(prev) = self.last_seq.filter(|_| !restarted) {
+                if let Some(prev) = self.last_seq.filter(|_| !restarted && !wrapped_u8) {
                     if seq != prev.wrapping_add(1) {
                         self.gaps += 1;
                         if self.gaps > 5 {
@@ -435,9 +439,12 @@ impl Usb0416VoiceSession {
             return ev;
         }
 
-        // Receiver-announced voice key down
-        let voice_key_down =
-            data.len() >= 3 && data[0] == 0x01 && data[1] == 0x82 && data[2] == 0x03;
+        // Receiver-announced voice key down (`01 82 03 ...`, byte 6 == 1 on press, 0 on release)
+        let voice_key_down = data.len() >= 3
+            && data[0] == 0x01
+            && data[1] == 0x82
+            && data[2] == 0x03
+            && !(data.len() >= 7 && data[6] == 0);
         if voice_key_down && self.phase == Usb0416Phase::Idle {
             ev.commands.push(pad_usb_0416_frame(&[0x01, 0x82, 0x01, 0x00]));
             ev.commands.push(pad_usb_0416_frame(&[0x01, 0x08, 0x01, 0x00]));
@@ -532,7 +539,7 @@ impl Usb0416VoiceSession {
             }
 
             if now_ms >= self.keepalive_ms {
-                ev.commands.push(pad_usb_0416_frame(&[0x0A, 0x54, 0x45]));
+                ev.commands.push(pad_usb_0416_frame(&[0x01, 0x0A, 0x54, 0x45]));
                 self.keepalive_ms = now_ms.saturating_add(USB_0416_KEEPALIVE_INTERVAL_MS);
             }
         }

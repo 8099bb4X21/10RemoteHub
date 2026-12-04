@@ -656,7 +656,7 @@ fn run_client_loop(
         };
         let mut reader = BufReader::new(stream);
         let mut parsers: HashMap<u8, HidReports> = HashMap::new();
-        let mut decoder = G7221Decoder::new();
+        let mut decoder = MacUsbAudioDecoder::new();
         let mut last_ping = Instant::now() - Duration::from_secs(5);
         let mut line = String::new();
         let mut released_unwanted = false;
@@ -767,10 +767,8 @@ fn run_client_loop(
                         }
                         HelperEvent::Audio { hex } => {
                             if let Some(bytes) = decode_hex(&hex) {
-                                if bytes.len() == 64 && bytes[0] == 0x01 && bytes[1] == 0x81 {
-                                    if let Ok(pcm) = decoder.decode(&bytes[6..46]) {
-                                        on_event(SourceEvent::VoicePcm16k(pcm.to_vec()));
-                                    }
+                                if let Some(pcm) = decoder.decode_frame(&bytes) {
+                                    on_event(SourceEvent::VoicePcm16k(pcm));
                                 }
                             }
                         }
@@ -830,6 +828,49 @@ fn run_client_loop(
                 "USB 接收器读取已停止，请点击「重新检测」；若仍失败，请拔下接收器重新插入。",
             ));
         }
+    }
+}
+
+#[cfg(target_os = "macos")]
+struct MacUsbAudioDecoder {
+    decoder: G7221Decoder,
+    last_seq: Option<u32>,
+}
+
+#[cfg(target_os = "macos")]
+impl MacUsbAudioDecoder {
+    fn new() -> Self {
+        Self {
+            decoder: G7221Decoder::new(),
+            last_seq: None,
+        }
+    }
+
+    fn reset(&mut self) {
+        self.decoder.reset();
+        self.last_seq = None;
+    }
+
+    /// Decode one 64-byte `01 81` frame from `Capture.c`, aligning filler/sequence handling
+    /// with `remotehub_core::protocols::Usb0416VoiceSession`:
+    /// - Skip `0xFFFFFFFF` filler frames (sent by both `XFDA400_B` and `XFDAG01_B`);
+    /// - Reset decoder on a genuine counter restart to 0 (e.g. after stale buffered frames),
+    ///   but NOT on normal 8-bit `255 -> 0` wraparound (`XFDA400_B`) or double-0 open.
+    fn decode_frame(&mut self, bytes: &[u8]) -> Option<Vec<u8>> {
+        if bytes.len() != 64 || bytes[0] != 0x01 || bytes[1] != 0x81 {
+            return None;
+        }
+        let seq = u32::from_le_bytes([bytes[46], bytes[47], bytes[48], bytes[49]]);
+        if seq == u32::MAX {
+            return None;
+        }
+        let wrapped_u8 = seq == 0 && self.last_seq == Some(255);
+        let restarted = seq == 0 && self.last_seq.is_some() && !wrapped_u8;
+        if restarted && self.last_seq != Some(0) {
+            self.decoder.reset();
+        }
+        self.last_seq = Some(seq);
+        self.decoder.decode(&bytes[6..46]).ok().map(|pcm| pcm.to_vec())
     }
 }
 
@@ -1042,5 +1083,48 @@ mod helper_error_tests {
         p.on_attempt();
         p.on_session_end(true, None, t0);
         assert!(!p.should_connect(true, t0 + Duration::from_secs(30)));
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn mac_usb_audio_decoder_skips_filler_and_preserves_state_across_u8_wrap() {
+        let filler = decode_hex(
+            "018100ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff",
+        )
+        .unwrap();
+        let mut f255 = decode_hex(
+            "0181011000006ddab6e52006a144028090d04cee061853e3346c198c77ab8a689784c51a24c660eddfc0aeece9bb010000000001000000000000000000000000",
+        )
+        .unwrap();
+        let mut f0 = decode_hex(
+            "018101020000babde6040ef0786ef742b2a464e165776231a820f698baac8d6adccdca77cbd87733a752a2fae9fb020000000001000000000000000000000000",
+        )
+        .unwrap();
+        f255[46..50].copy_from_slice(&255u32.to_le_bytes());
+        f0[46..50].copy_from_slice(&0u32.to_le_bytes());
+
+        let mut dec = MacUsbAudioDecoder::new();
+        assert!(dec.decode_frame(&filler).is_none(), "filler frame must be skipped");
+        let pcm1 = dec.decode_frame(&f255).expect("real frame 255 decodes");
+        let pcm2 = dec.decode_frame(&f0).expect("wrapped frame 0 decodes");
+        assert_eq!(pcm1.len(), 640);
+        assert_eq!(pcm2.len(), 640);
+        assert!(dec.decode_frame(&filler).is_none(), "trailing filler must be skipped");
+
+        // Compare against a continuous decoder without reset: 255 -> 0 must match byte-for-byte.
+        let mut raw = G7221Decoder::new();
+        let _ = raw.decode(&f255[6..46]).unwrap();
+        let expected_pcm2 = raw.decode(&f0[6..46]).unwrap().to_vec();
+        assert_eq!(pcm2, expected_pcm2, "u8 counter wrap 255->0 must not reset decoder");
+
+        // Genuine restart (e.g. stale seq 12 -> 0) DOES reset decoder.
+        let mut f12 = f255.clone();
+        f12[46..50].copy_from_slice(&12u32.to_le_bytes());
+        dec.reset();
+        let _ = dec.decode_frame(&f12).unwrap();
+        let pcm_restarted = dec.decode_frame(&f0).unwrap();
+        let mut fresh = G7221Decoder::new();
+        let expected_fresh = fresh.decode(&f0[6..46]).unwrap().to_vec();
+        assert_eq!(pcm_restarted, expected_fresh, "non-wrap restart to 0 resets decoder");
     }
 }

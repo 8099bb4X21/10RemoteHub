@@ -138,10 +138,12 @@ pub fn decode_wav_to_pcm16k(bytes: &[u8]) -> Result<Vec<u8>, String> {
 }
 
 /// Remote-mic clean-up before the gain: a first-order 100 Hz high-pass (removes the DC offset
-/// some decoders leave, e.g. `18D1:9450` starts near +4000) and, after the gain, a limiter at
-/// -1 dBFS instead of hard clipping at full scale. State carries across chunks of one take.
+/// some decoders leave, e.g. `18D1:9450` starts near +4000; primed on sample 0 to avoid an
+/// initial step thump) and, after the gain, a soft-knee limiter capping at -1 dBFS instead of
+/// brick-wall clipping. State carries across chunks of one take.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct RemoteConditioner {
+    primed: bool,
     last_x: f32,
     last_y: f32,
 }
@@ -150,17 +152,32 @@ pub struct RemoteConditioner {
 pub const REMOTE_LIMIT: i16 = 29_204;
 
 impl RemoteConditioner {
-    /// High-pass, gain and limit one chunk of 16 kHz PCM16 LE.
+    /// High-pass, gain and soft-knee limit one chunk of 16 kHz PCM16 LE.
     pub fn process(&mut self, pcm_le16: &[u8], gain_db: f32) -> Vec<u8> {
         let alpha = (-2.0 * std::f32::consts::PI * 100.0 / 16_000.0).exp();
         let scale = 10.0_f32.powf(gain_db.clamp(0.0, 24.0) / 20.0);
         let limit = f32::from(REMOTE_LIMIT);
+        let knee = limit * 0.75;
+        let headroom = limit - knee;
         let mut out = Vec::with_capacity(pcm_le16.len());
         for chunk in pcm_le16.chunks_exact(2) {
             let x = f32::from(i16::from_le_bytes([chunk[0], chunk[1]]));
-            self.last_y = alpha * (self.last_y + x - self.last_x);
-            self.last_x = x;
-            let y = (self.last_y * scale).round().clamp(-limit, limit) as i16;
+            if !self.primed {
+                self.primed = true;
+                self.last_x = x;
+                self.last_y = 0.0;
+            } else {
+                self.last_y = alpha * (self.last_y + x - self.last_x);
+                self.last_x = x;
+            }
+            let boosted = self.last_y * scale;
+            let mag = boosted.abs();
+            let limited = if mag <= knee {
+                boosted
+            } else {
+                boosted.signum() * (knee + headroom * ((mag - knee) / headroom).tanh())
+            };
+            let y = limited.round().clamp(-limit, limit) as i16;
             out.extend_from_slice(&y.to_le_bytes());
         }
         out
@@ -301,6 +318,10 @@ impl VoiceSession {
 
     pub fn last_take_stats(&self) -> Option<PcmTakeSummary> {
         self.last_take_stats
+    }
+
+    pub fn started_at_ms(&self) -> u64 {
+        self.started_at_ms
     }
 
     /// A remote-mic take that ended and is still playing its queued audio.
@@ -949,5 +970,15 @@ mod wav_decode_tests {
         let out = samples(&c.process(&pcm(quiet.iter().copied()), 0.0));
         let peak = out[1600..].iter().map(|v| v.abs()).max().unwrap();
         assert!((3800..=4010).contains(&peak), "{peak}");
+        // Soft-knee limiter smoothly compresses moderate peaks (~30k) below REMOTE_LIMIT instead of hard flat-topping.
+        let mut c = RemoteConditioner::default();
+        let moderate: Vec<i16> = tone.iter().map(|v| v / 2).collect(); // peak 8000 -> +12 dB = 31849
+        let out = samples(&c.process(&pcm(moderate.iter().copied()), 12.0));
+        let mod_peak = out[1600..].iter().map(|v| v.abs()).max().unwrap();
+        assert!(mod_peak > 26_000 && mod_peak < REMOTE_LIMIT, "soft-knee peak={mod_peak}");
+        // Priming sample 0 eliminates the initial DC step thump on short takes.
+        let mut c = RemoteConditioner::default();
+        let dc_short = samples(&c.process(&pcm(std::iter::repeat_n(-900i16, 160)), 12.0));
+        assert!(dc_short.iter().all(|&v| v == 0), "primed DC step: {:?}", &dc_short[..8]);
     }
 }

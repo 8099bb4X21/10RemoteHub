@@ -3,7 +3,7 @@
 //! Shared across macOS, Windows (WinUSB), and Linux:
 //! - Strictly decouples key interfaces (`MI_01`, `MI_04`) from voice interface (`MI_03`).
 //! - Never reports a fake green light when `MI_04` fails to open.
-//! - Runs `Usb0416VoiceSession` handshake, keepalive (`0a 54 45`), idle sync, and G.722.1 decode.
+//! - Runs `Usb0416VoiceSession` handshake, keepalive (`01 0a 54 45`), idle sync, and G.722.1 decode.
 
 use crate::platform::DetectedDevice;
 use nusb::transfer::{ControlIn, ControlType, Recipient, RequestBuffer};

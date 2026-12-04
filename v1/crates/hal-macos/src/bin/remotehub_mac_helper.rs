@@ -305,6 +305,7 @@ mod daemon {
             let mut br = BufReader::new(out);
             let mut buf = String::new();
             let mut tally = ReportTally::default();
+            let mut voice_audio_frames: u64 = 0;
             while alive_bg.load(Ordering::Relaxed) {
                 buf.clear();
                 match br.read_line(&mut buf) {
@@ -314,14 +315,29 @@ mod daemon {
                             capture_log(buf.trim());
                         }
                         if let Some(ev) = translate_capture_line(buf.trim()) {
-                            if let HelperEvent::Ready { audio, .. } = &ev {
-                                kr_bg.store(true, Ordering::SeqCst);
-                                vr_bg.store(*audio, Ordering::SeqCst);
-                            }
-                            if let HelperEvent::Report { interface, .. } = &ev {
-                                if let Some(msg) = tally.note(*interface, Instant::now()) {
-                                    capture_log(&msg);
+                            match &ev {
+                                HelperEvent::Ready { audio, .. } => {
+                                    kr_bg.store(true, Ordering::SeqCst);
+                                    vr_bg.store(*audio, Ordering::SeqCst);
                                 }
+                                HelperEvent::Report { interface, .. } => {
+                                    if let Some(msg) = tally.note(*interface, Instant::now()) {
+                                        capture_log(&msg);
+                                    }
+                                }
+                                HelperEvent::VoiceStart => {
+                                    voice_audio_frames = 0;
+                                }
+                                HelperEvent::Audio { .. } => {
+                                    voice_audio_frames += 1;
+                                }
+                                HelperEvent::VoiceEnd => {
+                                    capture_log(&format!(
+                                        "voice take audio_frames={voice_audio_frames}"
+                                    ));
+                                    voice_audio_frames = 0;
+                                }
+                                _ => {}
                             }
                             let line = serde_json::to_string(&ev).unwrap_or_default();
                             if writeln!(w, "{line}").is_err() || w.flush().is_err() {

@@ -12,7 +12,7 @@ use remotehub_core::nine_key::{Composition, InputMode, PinyinDictionary};
 use remotehub_core::photo::{Homography, PhotoError, Point2, rectify_rgba8, rectified_size};
 use remotehub_core::protocols::{
     AtvVoiceSession, GenericBleSession, Usb0416Phase, Usb0416VoiceSession, VoiceProtocolId,
-    fallback_ble_pair, parse_pnp_id,
+    fallback_ble_pair, pad_usb_0416_frame, parse_pnp_id,
 };
 use remotehub_core::source::{ChannelHealth, HealthCode, SourceStatus, TransportKind};
 use remotehub_core::updater::{
@@ -131,10 +131,10 @@ fn usb_0416_voice_session_handshake_audio_keepalive_and_stop() {
     assert_eq!(s.phase(), Usb0416Phase::Streaming);
     assert_eq!(ev.voice, Some(true));
 
-    // Tick immediately emits keepalive `0a 54 45`
+    // Tick immediately emits keepalive `01 0a 54 45`
     let tk = s.tick(1040);
     assert_eq!(tk.commands.len(), 1);
-    assert_eq!(&tk.commands[0][..3], &[0x0A, 0x54, 0x45]);
+    assert_eq!(&tk.commands[0][..4], &[0x01, 0x0A, 0x54, 0x45]);
 
     // Feed a valid 64-byte `01 81` audio packet -> outputs 640 bytes of 16 kHz PCM
     let mut pkt = [0u8; 64];
@@ -146,9 +146,10 @@ fn usb_0416_voice_session_handshake_audio_keepalive_and_stop() {
     assert_eq!(ev.pcm_16k.len(), 640);
     assert_eq!(s.audio_frames, 1);
 
-    // Host requests stop; if audio still arrives >200ms later, alternate stop `01 01 00 00` is sent.
+    // Host requests stop (`01 01 00 00`); if audio still arrives >200ms later, stop is retried once.
     let stop_ev = s.request_stop(1100);
     assert_eq!(stop_ev.voice, Some(false));
+    assert_eq!(&stop_ev.commands[0][..4], &[0x01, 0x01, 0x00, 0x00]);
     assert_eq!(s.phase(), Usb0416Phase::Stopping);
     let alt_ev = s.feed_report(&pkt, 1350);
     assert_eq!(alt_ev.commands.len(), 1);
@@ -181,9 +182,12 @@ fn usb_0416_batch_xfda400_streams_without_handshake_acks() {
     assert_eq!(s.phase(), Usb0416Phase::HandshakeStep1);
     // The receiver's own key-down report changes nothing while the host's handshake runs.
     assert!(s.feed_report(&[0x01, 0x82, 0x03, 0, 0, 0, 0x01], 1010).commands.is_empty());
-    // Its first audio opens the stream; the filler frame itself is not decoded.
+    // Its first audio opens the stream and immediately sends `01 01 01 00` so XFDA400_B
+    // enters continuous streaming instead of stopping after its ~55-frame pre-roll; the
+    // filler frame itself is not decoded.
     let ev = s.feed_report(&pkts[0], 1040);
     assert_eq!(ev.voice, Some(true));
+    assert_eq!(ev.commands, vec![pad_usb_0416_frame(&[0x01, 0x01, 0x01, 0x00])]);
     assert_eq!(s.phase(), Usb0416Phase::Streaming);
     assert!(ev.pcm_16k.is_empty());
     let mut pcm = 0;
@@ -195,6 +199,33 @@ fn usb_0416_batch_xfda400_streams_without_handshake_acks() {
     assert_eq!(pcm, 5 * 640);
     assert_eq!(s.gaps, 0);
     assert_eq!(s.phase(), Usb0416Phase::Streaming);
+
+    // XFDA400_B uses a 1-byte counter (byte 46) that wraps 255 -> 0 every 5.12 s: wrapping
+    // from 255 to 0 must NOT count as a gap and must NOT reset the decoder mid-sentence.
+    let mut wrap_s = Usb0416VoiceSession::new();
+    let _ = wrap_s.request_start(1000);
+    let mut f255 = pkts[3].clone();
+    let mut f0 = pkts[4].clone();
+    f255[46..50].copy_from_slice(&255u32.to_le_bytes());
+    f0[46..50].copy_from_slice(&0u32.to_le_bytes());
+    let ev1 = wrap_s.feed_report(&f255, 1040);
+    assert_eq!(ev1.voice, Some(true));
+    let ev2 = wrap_s.feed_report(&f0, 1060);
+    assert_eq!(wrap_s.gaps, 0);
+    let mut raw_dec = remotehub_codec_g7221::Decoder::new();
+    let _ = raw_dec.decode(&f255[6..46]).unwrap();
+    assert_eq!(
+        ev2.pcm_16k,
+        raw_dec.decode(&f0[6..46]).unwrap().to_vec(),
+        "255 -> 0 wraparound must keep continuous decoder state"
+    );
+
+    // Late voice-key release packet (`01 82 03 00 00 00 00`) arriving while Idle must NOT
+    // start a bogus voice handshake.
+    let mut idle_s = Usb0416VoiceSession::new();
+    let rel_ev = idle_s.feed_report(&[0x01, 0x82, 0x03, 0, 0, 0, 0x00, 0], 2000);
+    assert!(rel_ev.commands.is_empty());
+    assert_eq!(idle_s.phase(), Usb0416Phase::Idle);
 }
 
 #[test]
