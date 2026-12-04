@@ -253,10 +253,10 @@ pub(crate) mod native {
         OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW,
     };
     use windows_sys::Win32::UI::WindowsAndMessaging::{
-        EnumWindows, GetCursorPos, GetForegroundWindow, GetMenu, GetMenuItemCount, GetMenuItemID,
-        GetMenuState, GetMenuStringW, GetSubMenu, GetWindowTextW, GetWindowThreadProcessId, HMENU,
-        IsIconic, IsWindowVisible, MF_BYPOSITION, MF_DISABLED, MF_GRAYED, MF_SEPARATOR,
-        PostMessageW, SendMessageTimeoutW, SMTO_ABORTIFHUNG, WM_COMMAND,
+        EnumChildWindows, EnumWindows, GetClassNameW, GetCursorPos, GetForegroundWindow, GetMenu,
+        GetMenuItemCount, GetMenuItemID, GetMenuState, GetMenuStringW, GetSubMenu, GetWindowTextW,
+        GetWindowThreadProcessId, HMENU, IsIconic, IsWindowVisible, MF_BYPOSITION, MF_DISABLED,
+        MF_GRAYED, MF_SEPARATOR, PostMessageW, SendMessageTimeoutW, SMTO_ABORTIFHUNG, WM_COMMAND,
     };
 
     fn to_wide(s: &str) -> Vec<u16> {
@@ -563,10 +563,30 @@ pub(crate) mod native {
         sha256_hex(parts.join(">").as_bytes())
     }
 
-    fn wake_chromium_uia(hwnd: HWND) {
+    fn send_wm_getobject(hwnd: HWND) {
         let mut res: usize = 0;
         unsafe {
             let _ = SendMessageTimeoutW(hwnd, 0x003D, 0, -4, SMTO_ABORTIFHUNG, 100, &mut res);
+        }
+    }
+
+    fn wake_chromium_uia(hwnd: HWND) {
+        send_wm_getobject(hwnd);
+        // Electron / Chromium apps often host web content in a child Chrome_RenderWidgetHostHWND;
+        // sending WM_GETOBJECT directly to it nudges lazy accessibility tree construction.
+        unsafe extern "system" fn wake_child(child: HWND, _lparam: LPARAM) -> BOOL {
+            let mut buf = [0u16; 64];
+            let n = unsafe { GetClassNameW(child, buf.as_mut_ptr(), buf.len() as i32) };
+            if n > 0 {
+                let class = String::from_utf16_lossy(&buf[..n as usize]);
+                if class == "Chrome_RenderWidgetHostHWND" || class.starts_with("Chrome_WidgetWin_") {
+                    send_wm_getobject(child);
+                }
+            }
+            1
+        }
+        unsafe {
+            let _ = EnumChildWindows(hwnd, Some(wake_child), 0);
         }
     }
 
@@ -1054,7 +1074,11 @@ pub(crate) mod native {
             lpstr_initial_dir: ptr::null(),
             lpstr_title: title.as_ptr(),
             // OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR
-            flags: 0x0000_1000 | 0x0000_0800 | 0x0000_0008,
+            // + OFN_NODEREFERENCELINKS (0x0010_0000) for app picker so `.lnk` shortcuts are returned cleanly.
+            flags: 0x0000_1000
+                | 0x0000_0800
+                | 0x0000_0008
+                | if kind == "app" { 0x0010_0000 } else { 0 },
             n_file_offset: 0,
             n_file_extension: 0,
             lpstr_def_ext: ptr::null(),
@@ -1340,7 +1364,11 @@ pub(crate) mod native {
     /// Every call runs on the chat-focus worker thread (MTA). Logs carry structure, never text.
     pub(crate) mod chat {
         use super::*;
-        use remotehub_runtime::chat_focus_engine::FocusBackend;
+        use remotehub_runtime::chat_focus_engine::{
+            COMPOSER_SIG_PREFIX, ComposerCandidate, FocusBackend, build_composer_signature,
+            composer_candidate_from_chain, select_composer,
+        };
+        use std::collections::HashMap;
         use windows::Win32::System::Ole::{
             SafeArrayDestroy, SafeArrayGetElement, SafeArrayGetLBound, SafeArrayGetUBound,
         };
@@ -1350,7 +1378,6 @@ pub(crate) mod native {
         };
         use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetLastInputInfo, IsWindowEnabled, LASTINPUTINFO};
 
-        const COMPOSER_SIG_PREFIX: &str = "struct:";
         const WM_MOUSEWHEEL: u32 = 0x020A;
 
         /// A UIA element compared by its runtime id (COM pointers differ per fetch).
@@ -1430,9 +1457,9 @@ pub(crate) mod native {
             el_is_editable(el, el_ctrl_type(el)) || el_is_password(el)
         }
 
-        /// Structure of an edit field for 「学习输入框」: roles, classes and automation ids up to
-        /// the window, never names (placeholders change with the conversation).
-        fn composer_structure(client: &UiaClient, el: &IUIAutomationElement) -> String {
+        /// Ancestor chain of an edit field up to its window: roles, classes and automation ids,
+        /// never text (placeholders change with the conversation).
+        fn composer_chain(client: &UiaClient, el: &IUIAutomationElement) -> Vec<String> {
             let mut chain = Vec::new();
             let mut cur = Some(el.clone());
             for _ in 0..64 {
@@ -1444,30 +1471,70 @@ pub(crate) mod native {
                 }
                 cur = client.parent(&node);
             }
-            format!("{COMPOSER_SIG_PREFIX}{}", sha256_hex(chain.join(">").as_bytes()))
+            chain
         }
 
-        /// Edit fields of `window` (bounded walk).
+        fn composer_self_desc(el: &IUIAutomationElement) -> String {
+            let ct = el_ctrl_type(el);
+            format!(
+                "{}|{}|{}|{}",
+                uia_control_type_to_role(ct),
+                el_class(el),
+                el_auto_id(el),
+                el_aria_role(el).trim().to_ascii_lowercase()
+            )
+        }
+
+        /// Multi-tier structural + semantic signature for 「学习输入框」 (`struct:<full16>:<near16>:<self16>[:id=<id16>]`).
+        fn composer_structure(client: &UiaClient, el: &IUIAutomationElement) -> String {
+            let chain = composer_chain(client, el);
+            let self_desc = composer_self_desc(el);
+            let auto_id = el_auto_id(el);
+            build_composer_signature(&chain, &self_desc, &auto_id)
+        }
+
+        fn composer_candidate(client: &UiaClient, el: &IUIAutomationElement) -> ComposerCandidate {
+            let chain = composer_chain(client, el);
+            let self_desc = composer_self_desc(el);
+            let auto_id = el_auto_id(el);
+            let role = engine_role(el);
+            let usable_visible = !el_is_password(el)
+                && el_is_editable(el, el_ctrl_type(el))
+                && el_is_enabled(el)
+                && el_is_focusable(el)
+                && shown(el);
+            let known_chat =
+                usable_visible && matches_win_chat_metadata(&auto_id, &el_name(el), &el_help(el));
+            composer_candidate_from_chain(&chain, &self_desc, &auto_id, role, usable_visible, known_chat)
+        }
+
+        /// Edit fields of `window` (bounded BFS skipping leaf UIA types that cannot host inputs).
         fn edit_fields(client: &UiaClient, window: &IUIAutomationElement) -> Vec<IUIAutomationElement> {
             let mut out = Vec::new();
             let mut queue = VecDeque::new();
             queue.push_back((window.clone(), 0usize));
-            let deadline = Instant::now() + Duration::from_millis(600);
+            let deadline = Instant::now() + Duration::from_millis(500);
             let mut visited = 0usize;
             while let Some((node, depth)) = queue.pop_front() {
-                if visited >= 1500 || Instant::now() >= deadline {
+                if visited >= 2500 || Instant::now() >= deadline {
                     break;
                 }
                 visited += 1;
                 let ct = el_ctrl_type(&node);
-                if matches!(ct, 50009 | 50010 | 50011 | 50014) {
+                // Skip leaf / chrome types (Button, CheckBox, Hyperlink, Image, Menu*, Radio,
+                // ScrollBar, Text, Thumb, Separator) so large Electron message lists don't blow
+                // the BFS budget before reaching the composer.
+                if matches!(
+                    ct,
+                    50000 | 50002 | 50005 | 50006 | 50009 | 50010 | 50011 | 50013 | 50014 | 50020 | 50027 | 50038
+                ) {
                     continue;
                 }
                 if is_edit_field(&node) {
                     out.push(node);
                     continue;
                 }
-                if depth >= 48 {
+                if depth >= 64 {
                     continue;
                 }
                 for child in client.children(&node) {
@@ -1484,17 +1551,35 @@ pub(crate) mod native {
         /// [`FocusBackend`] over Windows UI Automation (v0.3.1 `WinUIAFocusBackend`).
         pub(crate) struct UiaBackend {
             client: UiaClient,
-            /// Pids already asked to expose their Chromium accessibility tree.
-            prepared: Vec<u32>,
+            /// Pids asked to expose their Chromium accessibility tree: `(last_wake, saw_inputs)`.
+            prepared: HashMap<u32, (Instant, bool)>,
+            /// Recent `edit_fields` scan cached so `describe_inputs` never walks the UIA tree twice.
+            last_scan: Option<(Vec<i32>, Instant, Vec<IUIAutomationElement>)>,
         }
 
         impl UiaBackend {
             pub(crate) fn create() -> Result<Self, String> {
-                Ok(Self { client: UiaClient::create()?, prepared: Vec::new() })
+                Ok(Self {
+                    client: UiaClient::create()?,
+                    prepared: HashMap::new(),
+                    last_scan: None,
+                })
             }
 
             fn window_hwnd(&self, app: &str) -> Option<HWND> {
                 foreground().filter(|(_, a)| a.eq_ignore_ascii_case(app)).map(|(h, _)| h)
+            }
+
+            fn scan_edit_fields(&mut self, window: &UiaEl) -> Vec<IUIAutomationElement> {
+                let fields = edit_fields(&self.client, &window.el);
+                if !fields.is_empty() {
+                    let pid = el_pid(&window.el);
+                    if let Some(entry) = self.prepared.get_mut(&pid) {
+                        entry.1 = true;
+                    }
+                }
+                self.last_scan = Some((window.rid.clone(), Instant::now(), fields.clone()));
+                fields
             }
         }
 
@@ -1509,8 +1594,15 @@ pub(crate) mod native {
                 if let Some(hwnd) = self.window_hwnd(app) {
                     let mut pid = 0u32;
                     unsafe { GetWindowThreadProcessId(hwnd, &mut pid) };
-                    if !self.prepared.contains(&pid) {
-                        self.prepared.push(pid);
+                    let now = Instant::now();
+                    let need_wake = match self.prepared.get(&pid) {
+                        None => true,
+                        Some((last, saw_inputs)) => {
+                            !*saw_inputs && now.saturating_duration_since(*last) >= Duration::from_millis(1200)
+                        }
+                    };
+                    if need_wake {
+                        self.prepared.insert(pid, (now, false));
                         wake_chromium_uia(hwnd);
                     }
                 }
@@ -1582,7 +1674,8 @@ pub(crate) mod native {
             }
 
             fn discover(&mut self, window: &UiaEl) -> Option<UiaEl> {
-                let mut chat: Vec<IUIAutomationElement> = edit_fields(&self.client, &window.el)
+                let mut chat: Vec<IUIAutomationElement> = self
+                    .scan_edit_fields(window)
                     .into_iter()
                     .filter(|f| {
                         !el_is_password(f)
@@ -1598,31 +1691,35 @@ pub(crate) mod native {
                 if !spec.signature.starts_with(COMPOSER_SIG_PREFIX) {
                     return find_spec_in_window(&self.client, window.el.clone(), spec).map(wrap);
                 }
-                let matches: Vec<IUIAutomationElement> = edit_fields(&self.client, &window.el)
-                    .into_iter()
-                    .filter(|f| composer_structure(&self.client, f) == spec.signature)
+                let fields = self.scan_edit_fields(window);
+                let candidates: Vec<ComposerCandidate> = fields
+                    .iter()
+                    .map(|f| composer_candidate(&self.client, f))
                     .collect();
-                match matches.len() {
-                    0 => Err("no edit field with the learned structure".into()),
-                    1 => Ok(wrap(matches.into_iter().next().unwrap())),
-                    n => {
-                        let mut visible: Vec<IUIAutomationElement> =
-                            matches.into_iter().filter(shown).collect();
-                        if visible.len() == 1 {
-                            Ok(wrap(visible.remove(0)))
-                        } else {
-                            Err(format!("{n} edit fields share the learned structure"))
-                        }
-                    }
-                }
+                let idx = select_composer(&spec.signature, &spec.role, &candidates)?;
+                Ok(wrap(fields.into_iter().nth(idx).unwrap()))
             }
 
             fn describe_inputs(&mut self, window: &UiaEl) -> String {
-                edit_fields(&self.client, &window.el)
+                let fields = match &self.last_scan {
+                    Some((rid, at, cached))
+                        if !window.rid.is_empty()
+                            && rid == &window.rid
+                            && at.elapsed() < Duration::from_secs(2) =>
+                    {
+                        cached.clone()
+                    }
+                    _ => self.scan_edit_fields(window),
+                };
+                fields
                     .iter()
                     .take(8)
                     .map(|f| {
                         let sig = composer_structure(&self.client, f);
+                        let short_sig = sig
+                            .strip_prefix(COMPOSER_SIG_PREFIX)
+                            .and_then(|s| s.get(..8))
+                            .unwrap_or(&sig);
                         format!(
                             "[{} class={} id={} name_len={} enabled={} focusable={} shown={} password={} sig={}]",
                             uia_control_type_to_role(el_ctrl_type(f)),
@@ -1633,7 +1730,7 @@ pub(crate) mod native {
                             el_is_focusable(f),
                             shown(f),
                             el_is_password(f),
-                            &sig[COMPOSER_SIG_PREFIX.len()..COMPOSER_SIG_PREFIX.len() + 8]
+                            short_sig
                         )
                     })
                     .collect::<Vec<_>>()

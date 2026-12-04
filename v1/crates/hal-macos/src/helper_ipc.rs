@@ -123,6 +123,8 @@ pub fn classify_helper_error(stage: &str, detail: &str) -> (CollectorStage, Opti
         }
     } else if combined.contains("set configuration")
         || combined.contains("read configuration")
+        || combined.contains("validate configuration")
+        || combined.contains("hid descriptor")
         || combined.contains("open device")
         || combined.contains("detach")
     {
@@ -161,10 +163,20 @@ pub fn helper_error_key_status(stage: &str, detail: &str) -> Option<(HealthCode,
             HealthCode::DeviceBusy,
             "USB 接收器正被系统或其他程序占用，请稍候或重新插拔一次。".to_string(),
         )
+    } else if detail.contains("read HID descriptor") {
+        (
+            HealthCode::IoError,
+            "读取 USB 接收器 HID 描述符失败（设备仍在连接中），请尝试更换直连 USB 口或导出诊断日志反馈。".to_string(),
+        )
+    } else if detail.contains("validate configuration") || detail.contains("NOT_SUPPORTED") {
+        (
+            HealthCode::DriverInterfaceInactive,
+            "该批次 USB 接收器的接口结构暂未适配，请导出诊断日志反馈以补充适配。".to_string(),
+        )
     } else {
         (
             HealthCode::IoError,
-            "USB 接收器连接已中断，请重新插拔接收器后点击「重新检测」。".to_string(),
+            "USB 接收器通信异常，请点击「重新检测」；若仍失败请更换 USB 口或导出诊断日志。".to_string(),
         )
     })
 }
@@ -854,6 +866,20 @@ mod helper_error_tests {
             classify_helper_error("claim", "claim interface 3: LIBUSB_ERROR_ACCESS (-3)"),
             (CollectorStage::VoiceClaimFailed, Some(3), Some(-3))
         );
+        assert_eq!(
+            classify_helper_error(
+                "error",
+                "collector read HID descriptor interface 0 length 63: LIBUSB_ERROR_IO (-1)"
+            ),
+            (CollectorStage::SessionError, Some(0), Some(-1))
+        );
+        let desc_status = helper_error_key_status(
+            "error",
+            "collector read HID descriptor interface 0 length 63: LIBUSB_ERROR_IO (-1)",
+        )
+        .unwrap();
+        assert_eq!(desc_status.0, HealthCode::IoError);
+        assert!(desc_status.1.contains("HID 描述符"));
     }
 
     #[test]

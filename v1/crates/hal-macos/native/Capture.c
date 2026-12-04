@@ -142,10 +142,11 @@ int main(int argc, char **argv) {
     libusb_context *context = NULL;
     libusb_device_handle *handle = NULL;
     struct libusb_config_descriptor *config = NULL;
-    int detached = 0, claimed[5] = {0}, phase = 0, rc = libusb_init(&context);
+    int detached = 0, claimed[5] = {0}, descriptor_ok[5] = {0}, phase = 0, rc = libusb_init(&context);
     const char *operation = "initialize";
     Reader readers[8] = {0}; int reader_count = 0, seen[5] = {0}, voice_in = 0, voice_out = 0;
     int report_lengths[5] = {0};
+    int key_descriptors_ok = 0, last_desc_err = LIBUSB_ERROR_IO, last_desc_iface = 0;
     char descriptor_operation[80];
     char claim_operation[48];
     double deadline = 0, keepalive = 0, idle_sync = 0;
@@ -220,19 +221,42 @@ int main(int argc, char **argv) {
          * stops mid-transfer; the kernel's own 5 s enumeration reads time out on it too. Giving up
          * hands it back, which re-enumerates it (15-25 s) and the next attempt meets the same
          * state (2026-11-27 23:24: four rounds, 2.5 min). Ask again while still holding it. */
+        int best_rc = LIBUSB_ERROR_IO;
         for (int attempt = 0; attempt < DESCRIPTOR_ATTEMPTS; ++attempt) {
             if (attempt) usleep(DESCRIPTOR_RETRY_PAUSE_US);
             rc = libusb_control_transfer(handle, 0x81, 6, 0x2200, number, descriptor,
                                          (uint16_t)report_lengths[number], DESCRIPTOR_TIMEOUT_MS);
+            best_rc = rc;
             if (rc == report_lengths[number] || rc == LIBUSB_ERROR_NO_DEVICE) break;
             trace("descriptor_attempt_failed", number, rc);
         }
-        if (rc != report_lengths[number]) { if (rc >= 0) rc = LIBUSB_ERROR_IO; goto cleanup; }
-        packet("descriptor", number, descriptor, rc);
+        if (best_rc == LIBUSB_ERROR_NO_DEVICE) { rc = best_rc; goto cleanup; }
+        if (best_rc > 0) {
+            if (best_rc != report_lengths[number]) trace("descriptor_short", number, best_rc);
+            descriptor_ok[number] = 1;
+            if (number != 3) ++key_descriptors_ok;
+            packet("descriptor", number, descriptor, best_rc);
+        } else {
+            /* Do not abort the entire 5-interface session when one interface (e.g. interface 0
+             * on an XFDA400_B batch behind a USB 2.0 hub) fails EP0 report-descriptor read:
+             * keep going so the remaining key and voice interfaces stay usable. */
+            trace("descriptor_skipped", number, best_rc);
+            last_desc_err = best_rc ? best_rc : LIBUSB_ERROR_IO;
+            last_desc_iface = number;
+        }
+    }
+    if (key_descriptors_ok == 0) {
+        snprintf(descriptor_operation, sizeof descriptor_operation,
+                 "read HID descriptor interface %d length %d",
+                 last_desc_iface, report_lengths[last_desc_iface]);
+        operation = descriptor_operation;
+        rc = last_desc_err;
+        goto cleanup;
     }
     operation = "start continuous reads";
     for (int i = 0; i < reader_count; ++i) {
         Reader *r = &readers[i];
+        if (r->interface != 3 && !descriptor_ok[r->interface]) continue;
         r->transfer = libusb_alloc_transfer(0);
         if (!r->transfer) { rc = LIBUSB_ERROR_NO_MEM; goto cleanup; }
         if (r->type == 3)
@@ -247,7 +271,7 @@ int main(int argc, char **argv) {
     if (rc) goto cleanup;
     trace("collector_ready_sync", 0, 0);
     idle_sync = clock_now() + IDLE_SYNC_SECONDS;
-    puts("{\"type\":\"ready\",\"interfaces\":4,\"audio\":true}");
+    printf("{\"type\":\"ready\",\"interfaces\":%d,\"audio\":true}\n", key_descriptors_ok);
     while (!stopping && getppid() == parent) {
         char controls[64];
         ssize_t length = read(STDIN_FILENO, controls, sizeof controls);

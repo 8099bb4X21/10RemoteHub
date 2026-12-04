@@ -181,6 +181,12 @@ export interface RunningAppInfo {
   pid: number;
 }
 
+export interface LaunchableAppInfo {
+  name: string;
+  path: string;
+  source?: string;
+}
+
 export interface AppMenuEntry {
   path: string[];
   display: string;

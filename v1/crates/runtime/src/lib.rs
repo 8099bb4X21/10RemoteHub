@@ -17,6 +17,7 @@ pub use platform::{
     AppMenuEntry, AudioOutputDeviceInfo, ChatFocusAppEntry, ChatFocusConfig, ChatFocusStatusEntry,
     DetectedDevice,
     InputAnchor,
+    LaunchableAppInfo,
     LearnTarget, PermissionsSnapshot, PickedUiElement, PlatformBackend, RunningAppInfo,
     UnlistedDevice, WindowOp,
     normalize_imported_library_with_chat_focus, parse_persisted_chat_focus_json,

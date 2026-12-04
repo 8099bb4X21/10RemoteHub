@@ -25,6 +25,17 @@ pub struct RunningAppInfo {
     pub pid: u32,
 }
 
+/// Launchable desktop application discovered from running windows, Desktop (including Windows
+/// hidden Public Desktop), Start Menu, or macOS `/Applications`, for the「打开 / 收起 App」picker.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LaunchableAppInfo {
+    pub name: String,
+    pub path: String,
+    /// `"running"`, `"desktop"`, `"start_menu"`, or `"applications"`.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub source: String,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AppMenuEntry {
     pub path: Vec<String>,
@@ -431,6 +442,9 @@ pub trait PlatformBackend: Send + Sync {
         self.pick_ui_element().map(Some)
     }
     fn list_running_apps(&self) -> Vec<RunningAppInfo> {
+        Vec::new()
+    }
+    fn list_launchable_apps(&self) -> Vec<LaunchableAppInfo> {
         Vec::new()
     }
     fn list_app_menus(&self, _application: &str) -> Result<Vec<AppMenuEntry>, String> {

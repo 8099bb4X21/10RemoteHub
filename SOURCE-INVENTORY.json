@@ -1,5 +1,5 @@
 {
- "version": "1.0.0-alpha.57",
+ "version": "1.0.0-alpha.58",
  "files": [
   {
    "path": ".gitignore",
@@ -8,8 +8,8 @@
   },
   {
    "path": "CHANGELOG.md",
-   "size": 28219,
-   "sha256": "46d4732da553f3996a7c2e8f982ac5701ec7449766daf3fb51ddee50871d2158"
+   "size": 30800,
+   "sha256": "c7c6815f77a9a37b3346c2103686b660be32d189fbbb996e48e49977e7deb762"
   },
   {
    "path": "CONTRIBUTING.md",
@@ -24,7 +24,7 @@
   {
    "path": "README.md",
    "size": 11191,
-   "sha256": "ef6cc786c2079571eb8f2fbe2659cac61a6b7c671c1cde78cd2a487993061fc7"
+   "sha256": "f7c11eaf8024ac8252d8adbbcbc700360ef8f8aa6cf908f6e51aeea406ff25c6"
   },
   {
    "path": "SECURITY.md",
@@ -49,17 +49,17 @@
   {
    "path": "v1/Cargo.lock",
    "size": 25023,
-   "sha256": "8225947071a0882aefaed86d91d9a5808d8bf7d7959e4c94ef0062d1187e9c1f"
+   "sha256": "9ad05213ab2810b6805076b20398d5a13d741d151c5cbfcb41691ba10714fac3"
   },
   {
    "path": "v1/Cargo.toml",
    "size": 799,
-   "sha256": "48548d79291971e04540e88cc096657ee6a7fc10ebb74aebc6f311678c90fbff"
+   "sha256": "831790561d8b66827b3f17cd0f6fc406a2efd7fe22eb64de0caa38ff708e4d5b"
   },
   {
    "path": "v1/README.md",
    "size": 2593,
-   "sha256": "63c46e6528abf8e36c141bc3d7a4efe8a6ccc76e36489c58c69849d7559ad08f"
+   "sha256": "1f68d4747577b86066d2c555e7075de21f9641f1594b7df8b650bcc9d4530874"
   },
   {
    "path": "v1/SKILL.md",
@@ -174,7 +174,7 @@
   {
    "path": "v1/apps/desktop/package.json",
    "size": 572,
-   "sha256": "f9b8295782e1b5c38c3012dfd0142429f3e0d85e02d014cc72838c66031870ca"
+   "sha256": "df8815f50f59531e69ef86ea28469e133846454f12534bdda447f99f2a9044e5"
   },
   {
    "path": "v1/apps/desktop/packaging/linux/postinst",
@@ -194,7 +194,7 @@
   {
    "path": "v1/apps/desktop/packaging/macos/build_setup_pkg.sh",
    "size": 12410,
-   "sha256": "c9d6ea23803c0fb367cc3956ea7926854456a898d63ed49e1aaffbb730ccbeb5"
+   "sha256": "e338a34352cdc23cde634c4169027c414e2c2c187765b3bc9ac5332ae95c48da"
   },
   {
    "path": "v1/apps/desktop/packaging/macos/uninstall_macos.sh",
@@ -204,7 +204,7 @@
   {
    "path": "v1/apps/desktop/packaging/windows/build_setup_exe.ps1",
    "size": 6256,
-   "sha256": "45a26df05743fef573dc24d05cf46e647305e36ef942bb517ba0a0df714dbb05"
+   "sha256": "bdc77b7f58afdd358a32dc6cb1d7dd793e2788cce28a43570a8104699d949416"
   },
   {
    "path": "v1/apps/desktop/pnpm-lock.yaml",
@@ -219,12 +219,12 @@
   {
    "path": "v1/apps/desktop/src-tauri/Cargo.lock",
    "size": 125612,
-   "sha256": "7157b45ada323599220fb8b051d8319972114ae6af019d185bb1dd82449cd6e1"
+   "sha256": "241c5bbb2c96f72b595ee1d689136076985d2f2e9d43d43a464f76690f812e32"
   },
   {
    "path": "v1/apps/desktop/src-tauri/Cargo.toml",
    "size": 1641,
-   "sha256": "8ee7092acf5d8b889aab6f44d6c1133c10093e6cbc01b7fe1c9e029fe4bbcbb1"
+   "sha256": "c84ee66e3e9a29985338a9d8e8254a4919f1d1fbb89f0c43d8b05d96b298c677"
   },
   {
    "path": "v1/apps/desktop/src-tauri/Info.plist",
@@ -588,8 +588,8 @@
   },
   {
    "path": "v1/apps/desktop/src-tauri/src/lib.rs",
-   "size": 165241,
-   "sha256": "eb8993fc69bc03329caa46962462ae6cb11baf220e3b30b6c8eb5540be9f97f3"
+   "size": 165790,
+   "sha256": "321e19c51ba5bcf9c5823ef1247167c7133b74b5b9cc26e441cbbd7fc8015c1e"
   },
   {
    "path": "v1/apps/desktop/src-tauri/src/main.rs",
@@ -609,7 +609,7 @@
   {
    "path": "v1/apps/desktop/src-tauri/tauri.conf.json",
    "size": 2239,
-   "sha256": "4b6f9025e94ecf36b0dafabbe02898e956b54265bc0d4294a9c5b2962a84316b"
+   "sha256": "c378017750f82dad0fe14c7560a131521fab5a8eb605b692adf1cc0e7d71e0c2"
   },
   {
    "path": "v1/apps/desktop/src/App.tsx",
@@ -629,7 +629,7 @@
   {
    "path": "v1/apps/desktop/src/__tests__/enrollment.test.ts",
    "size": 5305,
-   "sha256": "3f0582f6eaadedbf89e12bbbe7c4333bcb89cd50ad191c23226a316bcfd2bf15"
+   "sha256": "6118772f4379732475e7099ee6269e45aef25eef469367cb799f5bca3bb14beb"
   },
   {
    "path": "v1/apps/desktop/src/__tests__/learnPacing.test.ts",
@@ -663,8 +663,8 @@
   },
   {
    "path": "v1/apps/desktop/src/api.ts",
-   "size": 32295,
-   "sha256": "14ded6a07d7985eafafb23ebf2609eff02e61c0f81e99c87e09ed1004ce605de"
+   "size": 33623,
+   "sha256": "5a523ff62c6fd8fca32278160510567daeb24df1f54646ca34ef9706bbd5f614"
   },
   {
    "path": "v1/apps/desktop/src/assets/app-icon.svg",
@@ -723,8 +723,8 @@
   },
   {
    "path": "v1/apps/desktop/src/components/Inspector.tsx",
-   "size": 38678,
-   "sha256": "3d0b50cd8205a23fc21b51add2d83e73c098161b2ca109bdee0401d5e0df1ef6"
+   "size": 47747,
+   "sha256": "64e40b6e081163ce3b4c26a7feb4c35ae5f933e8bbd3af0691d97a6274c29f59"
   },
   {
    "path": "v1/apps/desktop/src/components/MouseMoveEditor.tsx",
@@ -803,13 +803,13 @@
   },
   {
    "path": "v1/apps/desktop/src/styles.css",
-   "size": 71291,
-   "sha256": "731270cd03656c1612a25baa9dcff87bd332ed2ac0bc05d94be07874f29a545c"
+   "size": 72951,
+   "sha256": "814dc82339eb626816642faddfdafdc0d2ea0264c37e971df86267a2b3bf1580"
   },
   {
    "path": "v1/apps/desktop/src/types.ts",
-   "size": 8928,
-   "sha256": "9bd77992201cd86b8547f0e91ece861f348726d004a6d24325f6ceeaec219051"
+   "size": 9019,
+   "sha256": "f3bba76bee8ac709c454c6a86ca3779c7d75d96557c2a21fef6d11b1faca75a6"
   },
   {
    "path": "v1/apps/desktop/src/vite-env.d.ts",
@@ -1128,8 +1128,8 @@
   },
   {
    "path": "v1/crates/hal-macos/native/Capture.c",
-   "size": 20142,
-   "sha256": "b350b974db7a9c7a771894c5bdd39adfa19adc22f1059ac7ca5f58e1cc9d705a"
+   "size": 21413,
+   "sha256": "19e277a3b61c1a2a5e56c48f9b97f9ee3b68dadf4dfe0d57a5d29b96b7ca3dc1"
   },
   {
    "path": "v1/crates/hal-macos/native/tests/capture_test.c",
@@ -1158,8 +1158,8 @@
   },
   {
    "path": "v1/crates/hal-macos/src/helper_ipc.rs",
-   "size": 41221,
-   "sha256": "956b487edc9703b16a21e485d8f4d24e560510a44a37e8bbdfed2460d0987641"
+   "size": 42467,
+   "sha256": "471d1859bfd6de418867b199d2cb77898a5ea9cf4d8e8c352e810266b6df58b3"
   },
   {
    "path": "v1/crates/hal-macos/src/hidutil.rs",
@@ -1178,18 +1178,18 @@
   },
   {
    "path": "v1/crates/hal-macos/src/mac_ax.rs",
-   "size": 77096,
-   "sha256": "5b5ed16ccb6391c9ae84838bdc8ef38e1b3a17305d88fb0e8232d15991ea7495"
+   "size": 78041,
+   "sha256": "07aa24172797623d93e7ee3716dd6fa7c625ac1a0c736acaf68da3d26738e2ea"
   },
   {
    "path": "v1/crates/hal-macos/src/mac_backend.rs",
-   "size": 25493,
-   "sha256": "fedf1fa2a84951ef5b3a1c92728c4808cf5d0d6540ab349cdf5e11da1c901d57"
+   "size": 27002,
+   "sha256": "105ea18170114e25931e04d950d9f912b159aa0934b8b3f28517618d136795af"
   },
   {
    "path": "v1/crates/hal-macos/src/mac_chat_focus.rs",
-   "size": 13263,
-   "sha256": "9ba4195170552a7fc19c41fb4a4ac5a546b7fa07ead32cdef43f1be95dfccc5f"
+   "size": 14186,
+   "sha256": "1192a6df95551f900797d37a19baca9a6624d6a2174ad28c924cde4d49c9b7ea"
   },
   {
    "path": "v1/crates/hal-macos/src/mac_keys.rs",
@@ -1253,13 +1253,13 @@
   },
   {
    "path": "v1/crates/hal-windows/src/win_backend.rs",
-   "size": 88830,
-   "sha256": "83b65b1890744c005f0d0d30966b9995127a895e18b5c5e8af2a1ea85f12767a"
+   "size": 113808,
+   "sha256": "bd41a63548902a2000fdfd0f87ac0f8a4eaa10cb76ec275e57865a41ea43f33c"
   },
   {
    "path": "v1/crates/hal-windows/src/win_chat_focus.rs",
-   "size": 7488,
-   "sha256": "0bc3b82d93cc09fe57f9c0de00b6fc3270375ed65bc995421b65cbf784db7c07"
+   "size": 8426,
+   "sha256": "296db0ac60e9609eac3b1398e386be0f6d30b084f9bbf63b3e9873a1bc4dab94"
   },
   {
    "path": "v1/crates/hal-windows/src/win_hid_live.rs",
@@ -1273,8 +1273,8 @@
   },
   {
    "path": "v1/crates/hal-windows/src/win_uia.rs",
-   "size": 72221,
-   "sha256": "07d8b3f1e2998eaeb886c32f64c0bac739dfde27223b49f2efed7355b312ce77"
+   "size": 76627,
+   "sha256": "cde4ff04047e530242a41e276701db8e2598a12cbef74e297e49095b30cb2920"
   },
   {
    "path": "v1/crates/hal-windows/src/winusb_ops.rs",
@@ -1288,8 +1288,8 @@
   },
   {
    "path": "v1/crates/runtime/src/chat_focus_engine.rs",
-   "size": 23283,
-   "sha256": "8aa813369c200ca445f3fada6310950c2064fa13bfc05573a49a94c0e7b86da3"
+   "size": 39982,
+   "sha256": "215ef1c1884ce0cf0093ec7244befb535474e8c8923b8581b9e8d0cc38fed5d3"
   },
   {
    "path": "v1/crates/runtime/src/cli_ipc.rs",
@@ -1298,13 +1298,13 @@
   },
   {
    "path": "v1/crates/runtime/src/engine.rs",
-   "size": 141200,
-   "sha256": "ee29ae12fe101f38274299c00ebc8da72b877c1eec0d349cd643402040c6c66d"
+   "size": 141695,
+   "sha256": "96ad53c71ebc42dd64993ccd1229741b26b20c6b0b75822410a3c046edb7a94e"
   },
   {
    "path": "v1/crates/runtime/src/lib.rs",
-   "size": 1195,
-   "sha256": "e55459bd6144ea12342b4d44f717f849c0233e579a8133fb7f8842f45cb2082c"
+   "size": 1218,
+   "sha256": "32f4e7ab7521a3f96e47276cb9f99caf7aced63061179a80a12fd404d538687e"
   },
   {
    "path": "v1/crates/runtime/src/mapping_e2e_tests.rs",
@@ -1318,8 +1318,8 @@
   },
   {
    "path": "v1/crates/runtime/src/platform.rs",
-   "size": 26601,
-   "sha256": "c19a541a8d2afc20f1011a32f5750ecf9b829005dccff26e62fc3dcfea3d648e"
+   "size": 27190,
+   "sha256": "0111d0c78e8115edabb1c394301fd8f5174402d831fd52b9b92f546dfd950638"
   },
   {
    "path": "v1/crates/runtime/src/usb_0416.rs",
@@ -1359,7 +1359,7 @@
   {
    "path": "v1/docs/PARITY-0.3.1.md",
    "size": 8272,
-   "sha256": "63647b27caddb2ef60f725297728cd4c06b801878e5f931b58dea9bc6ebf1a17"
+   "sha256": "b029f6e74246ee2bc3e87850ea7a45ac780fa9186267a007dfa07b501895b547"
   },
   {
    "path": "v1/docs/REMOTE-TYPES.md",

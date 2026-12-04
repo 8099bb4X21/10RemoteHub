@@ -9,6 +9,7 @@ import type {
   DiscoveredBtDongle,
   DownloadedUpdateData,
   ImportBackupResponse,
+  LaunchableAppInfo,
   PermissionsSnapshot,
   ReleaseInfoData,
   RemoteLibraryData,
@@ -208,7 +209,7 @@ export async function fetchDiagnosticsBundle(): Promise<DiagnosticsBundle> {
     return tauriInvoke<DiagnosticsBundle>("get_diagnostics_bundle");
   }
   return {
-    version: "1.0.0-alpha.57",
+    version: "1.0.0-alpha.58",
     platform: "preview",
     source_status: PREVIEW_STATUS,
     recent_events: [],
@@ -603,6 +604,43 @@ export async function listRunningApps(): Promise<RunningAppInfo[]> {
   return tauriInvoke<RunningAppInfo[]>("list_running_apps");
 }
 
+export async function listLaunchableApps(): Promise<LaunchableAppInfo[]> {
+  if (!isTauriRuntime()) {
+    return [
+      { name: "微信", path: "C:\\Program Files\\Tencent\\Weixin\\Weixin.exe", source: "running" },
+      { name: "WorkBuddy", path: "C:\\Program Files\\WorkBuddy\\WorkBuddy.exe", source: "desktop" },
+      { name: "QQ", path: "D:\\Program Files\\Tencent\\QQNT\\QQ.exe", source: "desktop" },
+      { name: "Visual Studio Code", path: "C:\\Program Files\\Microsoft VS Code\\Code.exe", source: "start_menu" },
+    ];
+  }
+  return tauriInvoke<LaunchableAppInfo[]>("list_launchable_apps");
+}
+
+export type FileDropEvent =
+  | { type: "hover" }
+  | { type: "leave" }
+  | { type: "drop"; paths: string[] };
+
+export async function subscribeFileDrop(
+  handler: (ev: FileDropEvent) => void
+): Promise<() => void> {
+  if (!isTauriRuntime()) {
+    return () => {};
+  }
+  const { getCurrentWebview } = await import("@tauri-apps/api/webview");
+  const unlisten = await getCurrentWebview().onDragDropEvent((event) => {
+    const p = event.payload;
+    if (p.type === "enter" || p.type === "over") {
+      handler({ type: "hover" });
+    } else if (p.type === "drop") {
+      handler({ type: "drop", paths: p.paths ?? [] });
+    } else {
+      handler({ type: "leave" });
+    }
+  });
+  return unlisten;
+}
+
 export async function listAppMenus(application: string): Promise<AppMenuEntry[]> {
   if (!isTauriRuntime()) {
     return [
@@ -746,7 +784,7 @@ export async function exportRemoteBackupJson(remoteId?: string): Promise<string>
     {
       format: "10remotehub.backup.v1",
       schema_version: 2,
-      app_version: "1.0.0-alpha.57",
+      app_version: "1.0.0-alpha.58",
       exported_at: Math.floor(Date.now() / 1000),
       scope: isSingle ? "remote" : "library",
       active: remotes[0]?.id ?? "",

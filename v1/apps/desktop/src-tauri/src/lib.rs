@@ -23,8 +23,9 @@ use remotehub_core::updater::{
 };
 use remotehub_runtime::{
     AppMenuEntry, AudioOutputDeviceInfo, ChatFocusConfig, CliIpcResponse, CliIpcServer,
-    DetectedDevice, HudSnapshot, LearnTarget, PermissionsSnapshot, PickedUiElement,
-    PlatformBackend, RunningAppInfo, RuntimeEngine, UiNotification, Usb0416Collector,
+    DetectedDevice, HudSnapshot, LaunchableAppInfo, LearnTarget, PermissionsSnapshot,
+    PickedUiElement, PlatformBackend, RunningAppInfo, RuntimeEngine, UiNotification,
+    Usb0416Collector,
 };
 use serde::Serialize;
 use serde_json::json;
@@ -1093,11 +1094,16 @@ fn check_virtual_mic(state: State<'_, LiveRuntime>) -> Result<remotehub_runtime:
         .check_virtual_mic((!out_dev.is_empty()).then_some(out_dev.as_str()))
 }
 
-/// Folders whose `*.log` files go into an exported report: the app's own logs, and on Windows
-/// the computer's Bluetooth voice link (Roaming) and the 补键组件 service (ProgramData).
+/// Folders whose `*.log` files go into an exported report: the app's own logs, on macOS the
+/// privileged helper's `capture.log`, and on Windows the Bluetooth voice link (Roaming) and
+/// 补键组件 service (ProgramData).
 fn log_dirs() -> Vec<PathBuf> {
     #[allow(unused_mut)]
     let mut dirs = vec![default_config_dir().join("logs")];
+    #[cfg(target_os = "macos")]
+    {
+        dirs.push(PathBuf::from("/Library/Logs/10RemoteHub"));
+    }
     #[cfg(target_os = "windows")]
     {
         if let Some(roaming) = std::env::var_os("APPDATA") {
@@ -1939,6 +1945,16 @@ async fn list_running_apps(state: State<'_, LiveRuntime>) -> Result<Vec<RunningA
     tauri::async_runtime::spawn_blocking(move || platform.list_running_apps())
         .await
         .map_err(|e| format!("读取已运行应用列表失败：{e}"))
+}
+
+#[tauri::command]
+async fn list_launchable_apps(
+    state: State<'_, LiveRuntime>,
+) -> Result<Vec<LaunchableAppInfo>, String> {
+    let platform = Arc::clone(&state.platform);
+    tauri::async_runtime::spawn_blocking(move || platform.list_launchable_apps())
+        .await
+        .map_err(|e| format!("读取本机应用列表失败：{e}"))
 }
 
 #[tauri::command]
@@ -3876,6 +3892,7 @@ fn run_desktop(config_dir_override: Option<PathBuf>, start_hidden: bool, _mappin
             pick_ui_element,
             probe_ui_element,
             list_running_apps,
+            list_launchable_apps,
             list_app_menus,
             pick_path_dialog,
             get_chat_focus_config,

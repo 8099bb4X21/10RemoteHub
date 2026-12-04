@@ -12,17 +12,19 @@
 use remotehub_core::model::UiElementSpec;
 use remotehub_runtime::ChatFocusStatusEntry;
 use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-/// How long voice start waits for its focus attempt.
-pub const VOICE_FOCUS_WAIT: Duration = Duration::from_millis(900);
+/// How long voice start waits for its focus attempt before proceeding with the IME hotkey.
+/// Kept tight so a slow Electron/UIA scan never stalls voice start or holds the engine lock long.
+pub const VOICE_FOCUS_WAIT: Duration = Duration::from_millis(350);
 
 #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
 enum Cmd {
     Switch { app: String, spec: Option<UiElementSpec> },
-    Voice { app: Option<String>, spec: Option<UiElementSpec>, done: Sender<()> },
+    Voice { app: Option<String>, spec: Option<UiElementSpec>, done: Sender<()>, cancelled: Arc<AtomicBool> },
     Scroll { app: String, history: Option<UiElementSpec>, composer: Option<UiElementSpec>, up: bool },
     Forget(String),
 }
@@ -70,14 +72,19 @@ impl WinChatFocus {
     }
 
     /// Focus the composer before voice; returns once done or after [`VOICE_FOCUS_WAIT`].
+    /// Marks the request cancelled on return so a slow background scan can never write focus
+    /// after the IME voice hotkey has already been injected.
     pub fn for_voice(&self, app: Option<&str>, spec: Option<&UiElementSpec>) {
         let (done, wait) = channel();
+        let cancelled = Arc::new(AtomicBool::new(false));
         self.send(Cmd::Voice {
             app: app.map(str::to_string),
             spec: spec.cloned(),
             done,
+            cancelled: Arc::clone(&cancelled),
         });
         let _ = wait.recv_timeout(VOICE_FOCUS_WAIT);
+        cancelled.store(true, Ordering::Release);
     }
 
     pub fn scroll(&self, app: &str, history: Option<&UiElementSpec>, composer: Option<&UiElementSpec>, up: bool) {
@@ -154,9 +161,19 @@ fn run(rx: Receiver<Cmd>, statuses: Statuses) {
                 engine.begin_switch(&mut backend, &app, spec, now(), &mut log);
                 engine.step(&mut backend, now(), &mut log);
             }
-            Ok(Cmd::Voice { app, spec, done }) => {
-                if let Some(app) = app.or_else(|| backend.frontmost()) {
-                    engine.focus_for_voice(&mut backend, &app, spec.as_ref(), &mut log);
+            Ok(Cmd::Voice { app, spec, done, cancelled }) => {
+                if cancelled.load(Ordering::Acquire) {
+                    engine.cancel_in_flight(now(), &mut log);
+                } else if let Some(app) = app.or_else(|| backend.frontmost()) {
+                    engine.focus_for_voice_cancellable(
+                        &mut backend,
+                        &app,
+                        spec.as_ref(),
+                        || cancelled.load(Ordering::Acquire),
+                        &mut log,
+                    );
+                } else {
+                    engine.cancel_in_flight(now(), &mut log);
                 }
                 let _ = done.send(());
             }

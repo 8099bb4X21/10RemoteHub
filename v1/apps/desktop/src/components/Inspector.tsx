@@ -9,7 +9,7 @@
 import { useEffect, useMemo, useState } from "react";
 import { mouseMoveStatus } from "../mouseMove";
 import { nineKeyStatus } from "../nineKey";
-import { pickPathDialog } from "../api";
+import { listLaunchableApps, pickPathDialog, subscribeFileDrop } from "../api";
 import {
   actionText,
   buildPalette,
@@ -29,6 +29,7 @@ import type {
   ButtonData,
   CommonActionEntry,
   GestureSlot,
+  LaunchableAppInfo,
   RemoteData,
 } from "../types";
 import { AppMenuPickerModal, UiControlPickerModal } from "./AxPickerModals";
@@ -106,6 +107,11 @@ export function Inspector({
   const [uiPickerOpen, setUiPickerOpen] = useState(false);
   const [menuPickerOpen, setMenuPickerOpen] = useState(false);
   const [browseError, setBrowseError] = useState("");
+  const [launchableApps, setLaunchableApps] = useState<LaunchableAppInfo[]>([]);
+  const [launchableLoading, setLaunchableLoading] = useState(false);
+  const [appPickerOpen, setAppPickerOpen] = useState(false);
+  const [appFilter, setAppFilter] = useState("");
+  const [dropHover, setDropHover] = useState(false);
 
   const profileButtons =
     (remote?.profiles.find((p) => p.id === remote.active_profile_id) ?? remote?.profiles[0])?.buttons ?? [];
@@ -153,7 +159,74 @@ export function Inspector({
         : ""
     );
     setNameDraft(button?.name ?? "");
+    setAppPickerOpen(false);
+    setAppFilter("");
+    setDropHover(false);
   }, [button?.id, layer?.id, gesture, savedAction]);
+
+  const pathEditorOpen = !voiceKey && (activeChip === "toggle_app" || activeChip === "file");
+
+  const loadLaunchableApps = async () => {
+    setLaunchableLoading(true);
+    setBrowseError("");
+    try {
+      const list = await listLaunchableApps();
+      setLaunchableApps(list);
+    } catch (err) {
+      setBrowseError(String(err));
+    } finally {
+      setLaunchableLoading(false);
+    }
+  };
+
+  useEffect(() => {
+    if (!pathEditorOpen || !button) {
+      setDropHover(false);
+      return;
+    }
+    let alive = true;
+    let unlisten: (() => void) | null = null;
+    void subscribeFileDrop((ev) => {
+      if (!alive) return;
+      if (ev.type === "hover") {
+        setDropHover(true);
+      } else if (ev.type === "leave") {
+        setDropHover(false);
+      } else if (ev.type === "drop") {
+        setDropHover(false);
+        const first = ev.paths.find((p) => p.trim().length > 0)?.trim();
+        if (!first) return;
+        setBrowseError("");
+        setTargetDraft(first);
+        setDraftChip(null);
+        setAppPickerOpen(false);
+        onAssignAction(
+          gesture,
+          activeChip === "file"
+            ? { kind: "file", target: first, application: appDraft.trim() }
+            : { kind: "toggle_app", target: first }
+        );
+      }
+    }).then((fn) => {
+      if (alive) {
+        unlisten = fn;
+      } else {
+        fn();
+      }
+    });
+    return () => {
+      alive = false;
+      unlisten?.();
+    };
+  }, [pathEditorOpen, activeChip, button?.id, gesture, appDraft, onAssignAction]);
+
+  const filteredLaunchableApps = useMemo(() => {
+    const q = appFilter.trim().toLowerCase();
+    if (!q) return launchableApps;
+    return launchableApps.filter(
+      (a) => a.name.toLowerCase().includes(q) || a.path.toLowerCase().includes(q)
+    );
+  }, [launchableApps, appFilter]);
 
   const textDirty =
     activeChip === "text" &&
@@ -464,8 +537,168 @@ export function Inspector({
 
         {!voiceKey && (activeChip === "toggle_app" || activeChip === "file") && (
           <div className="rh-inline-editor">
+            <div
+              className={`rh-drop-zone${dropHover ? " is-over" : ""}`}
+              role="button"
+              tabIndex={0}
+              onClick={async () => {
+                if (activeChip === "toggle_app") {
+                  const next = !appPickerOpen;
+                  setAppPickerOpen(next);
+                  if (next && launchableApps.length === 0) {
+                    await loadLaunchableApps();
+                  }
+                } else {
+                  setBrowseError("");
+                  try {
+                    const picked = await pickPathDialog("file");
+                    if (picked) {
+                      setTargetDraft(picked);
+                      setDraftChip(null);
+                      onAssignAction(gesture, {
+                        kind: "file",
+                        target: picked,
+                        application: appDraft.trim(),
+                      });
+                    }
+                  } catch (err) {
+                    setBrowseError(String(err));
+                  }
+                }
+              }}
+              onKeyDown={(e) => {
+                if (e.key === "Enter" || e.key === " ") {
+                  e.preventDefault();
+                  e.currentTarget.click();
+                }
+              }}
+            >
+              <div className="rh-drop-zone-title">
+                {dropHover
+                  ? "松手即可绑定此路径"
+                  : activeChip === "toggle_app"
+                    ? "把桌面应用图标拖到这里，或点此从列表选"
+                    : "把要打开的文件拖到这里，或点此浏览"}
+              </div>
+              <div className="rh-drop-zone-sub">
+                {activeChip === "toggle_app"
+                  ? isMacPlatform(platform)
+                    ? "支持直接拖入 .app，或从本机「应用程序」列表搜索"
+                    : "支持直接拖入桌面快捷方式 / .exe，或从本机列表（含公用桌面）搜索"
+                  : "支持任意文件或文件夹，拖入即自动保存"}
+              </div>
+            </div>
+
+            {activeChip === "toggle_app" && (
+              <div style={{ display: "flex", gap: 6 }}>
+                <button
+                  type="button"
+                  className="rh-btn is-sm"
+                  style={{ flex: 1 }}
+                  onClick={async () => {
+                    const next = !appPickerOpen;
+                    setAppPickerOpen(next);
+                    if (next && launchableApps.length === 0) {
+                      await loadLaunchableApps();
+                    }
+                  }}
+                >
+                  {appPickerOpen ? "收起应用列表" : "从本机应用列表选…"}
+                </button>
+                <button
+                  type="button"
+                  className="rh-btn is-sm"
+                  title="从磁盘浏览 .exe / .lnk / .app。"
+                  onClick={async () => {
+                    setBrowseError("");
+                    try {
+                      const picked = await pickPathDialog("app");
+                      if (picked) {
+                        setTargetDraft(picked);
+                        setDraftChip(null);
+                        setAppPickerOpen(false);
+                        onAssignAction(gesture, { kind: "toggle_app", target: picked });
+                      }
+                    } catch (err) {
+                      setBrowseError(String(err));
+                    }
+                  }}
+                >
+                  浏览磁盘…
+                </button>
+              </div>
+            )}
+
+            {activeChip === "toggle_app" && appPickerOpen && (
+              <div className="rh-app-picker-panel">
+                <div style={{ display: "flex", gap: 6 }}>
+                  <input
+                    className="rh-input is-sm"
+                    style={{ flex: 1 }}
+                    type="text"
+                    placeholder="搜索应用名（如 微信、QQ、WorkBuddy）…"
+                    value={appFilter}
+                    onChange={(e) => setAppFilter(e.target.value)}
+                    autoFocus
+                  />
+                  <button
+                    type="button"
+                    className="rh-btn is-sm"
+                    disabled={launchableLoading}
+                    onClick={() => void loadLaunchableApps()}
+                  >
+                    {launchableLoading ? "读取中…" : "刷新"}
+                  </button>
+                </div>
+                <div className="rh-app-picker-list">
+                  {launchableLoading && launchableApps.length === 0 ? (
+                    <div className="rh-card-caption">正在扫描桌面、开始菜单与运行中应用…</div>
+                  ) : filteredLaunchableApps.length === 0 ? (
+                    <div className="rh-card-caption">未找到匹配的应用，可直接把桌面图标拖到上方虚线框内。</div>
+                  ) : (
+                    filteredLaunchableApps.map((item) => {
+                      const tag =
+                        item.source === "running"
+                          ? "运行中"
+                          : item.source === "desktop"
+                            ? "桌面"
+                            : item.source === "start_menu"
+                              ? "开始菜单"
+                              : item.source === "applications"
+                                ? "应用程序"
+                                : "";
+                      return (
+                        <button
+                          key={`${item.name}-${item.path}`}
+                          type="button"
+                          className="rh-app-picker-item"
+                          title={item.path}
+                          onClick={() => {
+                            setTargetDraft(item.path);
+                            setDraftChip(null);
+                            setAppPickerOpen(false);
+                            setBrowseError("");
+                            onAssignAction(gesture, { kind: "toggle_app", target: item.path });
+                          }}
+                        >
+                          <span className="rh-app-picker-name">{item.name}</span>
+                          {tag && (
+                            <span
+                              className={`rh-app-picker-tag${item.source === "running" ? " is-running" : ""}`}
+                            >
+                              {tag}
+                            </span>
+                          )}
+                        </button>
+                      );
+                    })
+                  )}
+                </div>
+              </div>
+            )}
+
             <label className="rh-field-label" htmlFor="rh-target-path">
-              {activeChip === "toggle_app" ? "应用程序路径" : "目标文件路径"}
+              {activeChip === "toggle_app" ? "应用程序路径（也可直接粘贴）" : "目标文件路径"}
             </label>
             <div style={{ display: "flex", gap: 6 }}>
               <input
@@ -478,36 +711,37 @@ export function Inspector({
                     ? isMacPlatform(platform)
                       ? "/Applications/Notes.app"
                       : "C:\\Program Files\\...\\app.exe"
-                    : "选择或输入文件路径"
+                    : "选择、拖入或输入文件路径"
                 }
                 value={targetDraft}
                 onChange={(e) => setTargetDraft(e.target.value)}
               />
-              <button
-                type="button"
-                className="rh-btn is-sm"
-                title="从磁盘上选择要打开的文件。"
-                onClick={async () => {
-                  setBrowseError("");
-                  try {
-                    const picked = await pickPathDialog(activeChip === "toggle_app" ? "app" : "file");
-                    if (picked) {
-                      setTargetDraft(picked);
-                      setDraftChip(null);
-                      onAssignAction(
-                        gesture,
-                        activeChip === "file"
-                          ? { kind: "file", target: picked, application: appDraft.trim() }
-                          : { kind: "toggle_app", target: picked }
-                      );
+              {activeChip === "file" && (
+                <button
+                  type="button"
+                  className="rh-btn is-sm"
+                  title="从磁盘上选择要打开的文件。"
+                  onClick={async () => {
+                    setBrowseError("");
+                    try {
+                      const picked = await pickPathDialog("file");
+                      if (picked) {
+                        setTargetDraft(picked);
+                        setDraftChip(null);
+                        onAssignAction(gesture, {
+                          kind: "file",
+                          target: picked,
+                          application: appDraft.trim(),
+                        });
+                      }
+                    } catch (err) {
+                      setBrowseError(String(err));
                     }
-                  } catch (err) {
-                    setBrowseError(String(err));
-                  }
-                }}
-              >
-                {activeChip === "toggle_app" ? "选择 App…" : "浏览…"}
-              </button>
+                  }}
+                >
+                  浏览…
+                </button>
+              )}
             </div>
             {activeChip === "file" && (
               <div style={{ display: "flex", gap: 6 }}>
@@ -550,6 +784,7 @@ export function Inspector({
                 disabled={!targetDraft.trim()}
                 onClick={() => {
                   setDraftChip(null);
+                  setAppPickerOpen(false);
                   onAssignAction(
                     gesture,
                     activeChip === "file"

@@ -1630,10 +1630,10 @@ pub(crate) mod native {
         Ok(())
     }
 
-    /// Structure of an edit field up to its window — role, subrole and identifier of each
+    /// Ancestor chain of an edit field up to its window — role, subrole and identifier of each
     /// level, never text (v0.3.1 locator idea). Survives placeholder changes ("Ask anything"
     /// becoming something else after a reply) that broke label-based signatures.
-    fn composer_structure(el: *mut c_void) -> String {
+    fn composer_chain(el: *mut c_void) -> Vec<String> {
         let mut chain = Vec::new();
         let mut cur = CfRef::retain(el);
         for _ in 0..64 {
@@ -1649,10 +1649,26 @@ pub(crate) mod native {
             }
             cur = ax_copy(node.as_ptr(), "AXParent");
         }
-        format!("{COMPOSER_SIG_PREFIX}{}", sha256_hex(chain.join(">").as_bytes()))
+        chain
     }
 
-    const COMPOSER_SIG_PREFIX: &str = "struct:";
+    fn composer_self_desc(el: *mut c_void) -> String {
+        format!(
+            "{}|{}|{}",
+            ax_string(el, "AXRole"),
+            ax_string(el, "AXSubrole"),
+            ax_string(el, "AXIdentifier")
+        )
+    }
+
+    fn composer_structure(el: *mut c_void) -> String {
+        let chain = composer_chain(el);
+        let self_desc = composer_self_desc(el);
+        let ident = ax_string(el, "AXIdentifier");
+        remotehub_runtime::chat_focus_engine::build_composer_signature(&chain, &self_desc, &ident)
+    }
+
+    const COMPOSER_SIG_PREFIX: &str = remotehub_runtime::chat_focus_engine::COMPOSER_SIG_PREFIX;
     const INPUT_ROLES: &[&str] = &["AXTextArea", "AXTextField", "AXComboBox", "AXSearchField"];
 
     /// Edit fields of `window` (bounded walk).
@@ -1735,36 +1751,42 @@ pub(crate) mod native {
         found.map(AxEl)
     }
 
-    /// The learned control in `window`. A composer learned by structure (`struct:`) matches
-    /// the one edit field with that structure (on screen ones win a tie); anything else uses the
-    /// shared control matcher.
+    /// The learned control in `window`. A composer learned by structure (`struct:`) resolves
+    /// through the multi-tier cascade (full chain -> identifier -> local 3-level tail -> self ->
+    /// unambiguous visible composer); anything else uses the shared control matcher.
     pub(crate) fn resolve_spec(window: &AxEl, spec: &UiElementSpec) -> Result<AxEl, String> {
         if !spec.signature.starts_with(COMPOSER_SIG_PREFIX) {
             return find_spec_in_window(window.0.clone(), spec).map(AxEl);
         }
-        let matches: Vec<CfRef> = edit_fields(window)
-            .into_iter()
-            .filter(|f| {
-                (spec.role.is_empty() || ax_string(f.as_ptr(), "AXRole") == spec.role)
-                    && composer_structure(f.as_ptr()) == spec.signature
+        let fields = edit_fields(window);
+        let candidates: Vec<remotehub_runtime::chat_focus_engine::ComposerCandidate> = fields
+            .iter()
+            .map(|f| {
+                let p = f.as_ptr();
+                let chain = composer_chain(p);
+                let self_desc = composer_self_desc(p);
+                let ident = ax_string(p, "AXIdentifier");
+                let ph = ax_string(p, "AXPlaceholderValue");
+                let role = ax_string(p, "AXRole");
+                let usable_visible =
+                    el_usable(&AxEl(f.clone()), window).is_ok() && visible_in(p, window.0.as_ptr());
+                let known_chat = usable_visible && matches_chat_metadata(&ident, &ph);
+                remotehub_runtime::chat_focus_engine::composer_candidate_from_chain(
+                    &chain,
+                    &self_desc,
+                    &ident,
+                    role,
+                    usable_visible,
+                    known_chat,
+                )
             })
             .collect();
-        let pick = match matches.len() {
-            0 => return Err("no edit field with the learned structure".into()),
-            1 => matches.into_iter().next(),
-            n => {
-                let shown: Vec<CfRef> = matches
-                    .into_iter()
-                    .filter(|f| visible_in(f.as_ptr(), window.0.as_ptr()))
-                    .collect();
-                if shown.len() == 1 {
-                    shown.into_iter().next()
-                } else {
-                    return Err(format!("{n} edit fields share the learned structure"));
-                }
-            }
-        };
-        pick.map(AxEl).ok_or_else(|| "no edit field with the learned structure".into())
+        let idx = remotehub_runtime::chat_focus_engine::select_composer(
+            &spec.signature,
+            &spec.role,
+            &candidates,
+        )?;
+        Ok(AxEl(fields.into_iter().nth(idx).unwrap()))
     }
 
     /// One line per edit field: role, id, placeholder length, flags and structure hash prefix.
@@ -1776,6 +1798,10 @@ pub(crate) mod native {
             .map(|f| {
                 let p = f.as_ptr();
                 let sig = composer_structure(p);
+                let short_sig = sig
+                    .strip_prefix(COMPOSER_SIG_PREFIX)
+                    .and_then(|s| s.get(..8))
+                    .unwrap_or(&sig);
                 format!(
                     "[{} id={} ph_len={} settable={} enabled={} shown={} sig={}]",
                     ax_string(p, "AXRole"),
@@ -1784,7 +1810,7 @@ pub(crate) mod native {
                     ax_settable(p, "AXFocused"),
                     ax_bool(p, "AXEnabled") != Some(false),
                     visible_in(p, window.0.as_ptr()),
-                    &sig[COMPOSER_SIG_PREFIX.len()..COMPOSER_SIG_PREFIX.len() + 8],
+                    short_sig,
                 )
             })
             .collect();

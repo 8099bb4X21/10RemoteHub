@@ -15,8 +15,8 @@ use crate::mac_keys::{
 use crate::shortcuts::launch_mac_shortcut;
 use remotehub_core::model::{MouseAction, UiElementOp, UiElementSpec};
 use remotehub_runtime::{
-    AppMenuEntry, DetectedDevice, PermissionsSnapshot, PickedUiElement, PlatformBackend,
-    RunningAppInfo, WindowOp, scan_usb_devices_readonly,
+    AppMenuEntry, DetectedDevice, LaunchableAppInfo, PermissionsSnapshot, PickedUiElement,
+    PlatformBackend, RunningAppInfo, WindowOp, scan_usb_devices_readonly,
 };
 use std::collections::BTreeMap;
 use std::fs;
@@ -436,6 +436,40 @@ end tell
 
     fn list_running_apps(&self) -> Vec<RunningAppInfo> {
         mac_list_running_apps()
+    }
+
+    fn list_launchable_apps(&self) -> Vec<LaunchableAppInfo> {
+        let mut dirs: Vec<PathBuf> = vec![
+            PathBuf::from("/Applications"),
+            PathBuf::from("/System/Applications"),
+            PathBuf::from("/System/Applications/Utilities"),
+        ];
+        if let Some(home) = std::env::var_os("HOME") {
+            dirs.push(PathBuf::from(home).join("Applications"));
+        }
+        let mut by_path: BTreeMap<String, LaunchableAppInfo> = BTreeMap::new();
+        for dir in dirs {
+            let Ok(entries) = fs::read_dir(dir) else { continue };
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if path.extension().and_then(|e| e.to_str()) != Some("app") {
+                    continue;
+                }
+                let Some(name) = path.file_stem().and_then(|s| s.to_str()) else { continue };
+                if name.eq_ignore_ascii_case("10RemoteHub") {
+                    continue;
+                }
+                let full = path.to_string_lossy().to_string();
+                by_path.entry(full.clone()).or_insert_with(|| LaunchableAppInfo {
+                    name: name.to_string(),
+                    path: full,
+                    source: "applications".to_string(),
+                });
+            }
+        }
+        let mut out: Vec<LaunchableAppInfo> = by_path.into_values().collect();
+        out.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
+        out
     }
 
     fn list_app_menus(&self, application: &str) -> Result<Vec<AppMenuEntry>, String> {

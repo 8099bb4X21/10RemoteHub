@@ -1435,17 +1435,26 @@ impl RuntimeEngine {
                     }
                 ) {
                     CollectorStage::NoDevice
-                } else {
-                    CollectorStage::ClaimFailed
-                };
-                let diag_interface = if st.source_id == "usb:0416:0602" {
-                    if !st.keys_ready() {
-                        Some(4)
-                    } else if !st.voice_ready() {
-                        Some(3)
-                    } else {
-                        None
+                } else if matches!(
+                    st.keys,
+                    ChannelHealth::Unavailable {
+                        code: HealthCode::DriverInterfaceInactive
+                            | HealthCode::DeviceBusy
+                            | HealthCode::PermissionMissing,
+                        ..
                     }
+                ) {
+                    CollectorStage::ClaimFailed
+                } else {
+                    CollectorStage::SessionError
+                };
+                // Detailed per-interface failures arrive via `SourceEvent::CollectorDiagnostic`;
+                // do not synthesize a bogus `interface=4` on generic StatusChanged transitions.
+                let diag_interface = if st.source_id == "usb:0416:0602"
+                    && st.keys_ready()
+                    && !st.voice_ready()
+                {
+                    Some(3)
                 } else {
                     None
                 };

@@ -1,6 +1,6 @@
 # 10RemoteHub 1.0 源码导航
 
-1.0 是 Rust + Tauri 重写版，当前为 `1.0.0-alpha.57` 测试版。用户使用、安装、权限、隐私和已知限制统一看[根目录 README](../README.md)；安装包从 [GitHub Releases](https://github.com/yizhixiaoheigou/10RemoteHub/releases) 获取。
+1.0 是 Rust + Tauri 重写版，当前为 `1.0.0-alpha.58` 测试版。用户使用、安装、权限、隐私和已知限制统一看[根目录 README](../README.md)；安装包从 [GitHub Releases](https://github.com/yizhixiaoheigou/10RemoteHub/releases) 获取。
 
 ## 源码目录
 

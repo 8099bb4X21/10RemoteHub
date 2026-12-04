@@ -12,12 +12,230 @@
 //! - remember the composer per app while its window stays the same.
 
 use remotehub_core::model::UiElementSpec;
+use remotehub_core::protocols::sha256_hex;
 use std::collections::BTreeMap;
 
-/// How long one app switch keeps trying.
-pub const SWITCH_WINDOW_MS: u64 = 3_000;
-/// Composer searches per app switch.
-pub const SWITCH_SCANS: u32 = 3;
+/// Prefix shared by learned composer structural signatures on macOS and Windows.
+pub const COMPOSER_SIG_PREFIX: &str = "struct:";
+
+/// Candidate edit field extracted during a window scan for learned composer resolution.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ComposerCandidate {
+    /// Full ancestor-chain SHA-256 hex (64 chars), compatible with legacy `struct:<64hex>`.
+    pub full_hash: String,
+    /// Local 3-level tail hash prefix (16 hex chars of `[self, parent, grandparent]`).
+    pub near_hash: String,
+    /// Self-only descriptor hash prefix (16 hex chars of role/class/id/aria).
+    pub self_hash: String,
+    /// Optional semantic identifier (`AutomationId` / `AXIdentifier`) hash prefix (16 hex chars).
+    pub id_hash: Option<String>,
+    /// Engine role (`AXTextArea` / `AXTextField` / etc.).
+    pub role: String,
+    /// True if enabled, keyboard-focusable, non-password, and visible on screen.
+    pub usable_visible: bool,
+    /// True if metadata matches known chat composer ids or placeholder hints.
+    pub known_chat: bool,
+}
+
+fn hash16(input: &str) -> String {
+    sha256_hex(input.as_bytes())[..16].to_string()
+}
+
+/// Build a [`ComposerCandidate`] from an element's ancestor chain (`[self, parent, ...]`),
+/// self-only descriptor, and optional semantic id (`AutomationId` / `AXIdentifier`).
+pub fn composer_candidate_from_chain(
+    chain: &[String],
+    self_desc: &str,
+    semantic_id: &str,
+    role: String,
+    usable_visible: bool,
+    known_chat: bool,
+) -> ComposerCandidate {
+    let full_hash = sha256_hex(chain.join(">").as_bytes());
+    let near_chain: Vec<&str> = chain.iter().take(3).map(String::as_str).collect();
+    let near_hash = hash16(&near_chain.join(">"));
+    let self_hash = hash16(self_desc);
+    let trimmed_id = semantic_id.trim();
+    let id_hash = (!trimmed_id.is_empty()).then(|| hash16(&trimmed_id.to_ascii_lowercase()));
+    ComposerCandidate {
+        full_hash,
+        near_hash,
+        self_hash,
+        id_hash,
+        role,
+        usable_visible,
+        known_chat,
+    }
+}
+
+/// Build a compact (<= 77 bytes, well under the 128-byte config limit), privacy-safe multi-tier
+/// composer signature: `struct:<full16>:<near16>:<self16>[:id=<id16>]`.
+pub fn build_composer_signature(chain: &[String], self_desc: &str, semantic_id: &str) -> String {
+    let cand = composer_candidate_from_chain(chain, self_desc, semantic_id, String::new(), true, false);
+    let full16 = &cand.full_hash[..16];
+    match cand.id_hash {
+        Some(id16) => format!(
+            "{COMPOSER_SIG_PREFIX}{full16}:{}:{}:id={id16}",
+            cand.near_hash, cand.self_hash
+        ),
+        None => format!(
+            "{COMPOSER_SIG_PREFIX}{full16}:{}:{}",
+            cand.near_hash, cand.self_hash
+        ),
+    }
+}
+
+enum ParsedComposerSig<'a> {
+    Legacy { full_hash: &'a str },
+    Multi { full16: &'a str, near16: &'a str, self16: &'a str, id16: Option<&'a str> },
+}
+
+fn parse_composer_sig(sig: &str) -> Option<ParsedComposerSig<'_>> {
+    let body = sig.strip_prefix(COMPOSER_SIG_PREFIX)?;
+    if body.is_empty() {
+        return None;
+    }
+    let parts: Vec<&str> = body.split(':').collect();
+    if parts.len() == 1 {
+        return Some(ParsedComposerSig::Legacy { full_hash: parts[0] });
+    }
+    if parts.len() >= 3 {
+        let id16 = parts.get(3).and_then(|p| p.strip_prefix("id=")).filter(|s| !s.is_empty());
+        return Some(ParsedComposerSig::Multi {
+            full16: parts[0],
+            near16: parts[1],
+            self16: parts[2],
+            id16,
+        });
+    }
+    None
+}
+
+fn pick_unique_candidate(
+    indices: Vec<usize>,
+    candidates: &[ComposerCandidate],
+) -> Option<Result<usize, usize>> {
+    match indices.len() {
+        0 => None,
+        1 => Some(Ok(indices[0])),
+        n => {
+            let visible: Vec<usize> = indices
+                .into_iter()
+                .filter(|&i| candidates[i].usable_visible)
+                .collect();
+            if visible.len() == 1 {
+                Some(Ok(visible[0]))
+            } else {
+                Some(Err(n))
+            }
+        }
+    }
+}
+
+/// Resolve a learned `struct:` composer against the scanned edit fields of a window using an
+/// ordered cascade (exact full chain -> semantic id -> local 3-level tail -> self descriptor ->
+/// unambiguous known chat / unique visible composer), never guessing among multiple inputs.
+pub fn select_composer(
+    spec_sig: &str,
+    spec_role: &str,
+    candidates: &[ComposerCandidate],
+) -> Result<usize, String> {
+    let Some(parsed) = parse_composer_sig(spec_sig) else {
+        return Err("invalid learned composer signature".into());
+    };
+    let role_ok = |c: &ComposerCandidate| spec_role.is_empty() || c.role == spec_role;
+
+    // Tier 1: exact full ancestor-chain hash (supports both legacy 64-hex and multi-tier 16-hex).
+    let tier1: Vec<usize> = candidates
+        .iter()
+        .enumerate()
+        .filter(|(_, c)| match parsed {
+            ParsedComposerSig::Legacy { full_hash } => c.full_hash == full_hash,
+            ParsedComposerSig::Multi { full16, .. } => c.full_hash.starts_with(full16),
+        })
+        .map(|(i, _)| i)
+        .collect();
+    if let Some(res) = pick_unique_candidate(tier1, candidates) {
+        return res.map_err(|n| format!("{n} edit fields share the learned structure"));
+    }
+
+    if let ParsedComposerSig::Multi { near16, self16, id16, .. } = parsed {
+        // Tier 2: semantic AutomationId / AXIdentifier match (survives arbitrary DOM wrapper changes).
+        if let Some(id16) = id16 {
+            let tier2: Vec<usize> = candidates
+                .iter()
+                .enumerate()
+                .filter(|(_, c)| c.id_hash.as_deref() == Some(id16))
+                .map(|(i, _)| i)
+                .collect();
+            if let Some(Ok(idx)) = pick_unique_candidate(tier2, candidates) {
+                return Ok(idx);
+            }
+        }
+
+        // Tier 3: local 3-level structural tail (survives outer sidebar/banner/Document shifts).
+        let tier3: Vec<usize> = candidates
+            .iter()
+            .enumerate()
+            .filter(|(_, c)| c.near_hash == near16 && c.usable_visible)
+            .map(|(i, _)| i)
+            .collect();
+        if tier3.len() == 1 {
+            return Ok(tier3[0]);
+        }
+
+        // Tier 4: self-only descriptor (role + class/subrole + id + aria_role).
+        let tier4: Vec<usize> = candidates
+            .iter()
+            .enumerate()
+            .filter(|(_, c)| c.self_hash == self16 && c.usable_visible)
+            .map(|(i, _)| i)
+            .collect();
+        if tier4.len() == 1 {
+            return Ok(tier4[0]);
+        }
+    }
+
+    // Tier 5: safe unambiguous fallback (also rescues legacy `struct:<64hex>` when Electron DOM drifted).
+    let chat_visible: Vec<usize> = candidates
+        .iter()
+        .enumerate()
+        .filter(|(_, c)| c.usable_visible && c.known_chat)
+        .map(|(i, _)| i)
+        .collect();
+    if chat_visible.len() == 1 {
+        return Ok(chat_visible[0]);
+    }
+
+    let all_visible: Vec<usize> = candidates
+        .iter()
+        .enumerate()
+        .filter(|(_, c)| c.usable_visible)
+        .map(|(i, _)| i)
+        .collect();
+    if all_visible.len() == 1 {
+        return Ok(all_visible[0]);
+    }
+    if !spec_role.is_empty() {
+        let role_visible: Vec<usize> = all_visible
+            .iter()
+            .copied()
+            .filter(|&i| role_ok(&candidates[i]))
+            .collect();
+        if role_visible.len() == 1 {
+            return Ok(role_visible[0]);
+        }
+    }
+
+    Err("no edit field with the learned structure".into())
+}
+
+/// How long one app switch keeps trying (Electron/Chromium builds its AX tree lazily after wake).
+pub const SWITCH_WINDOW_MS: u64 = 6_000;
+/// Composer searches per app switch, spaced by [`SCAN_BACKOFF_MS`] so lazy trees have time to settle.
+pub const SWITCH_SCANS: u32 = 5;
+/// Minimum delay before the N-th retry scan after a miss (index = completed scans).
+const SCAN_BACKOFF_MS: &[u64] = &[0, 450, 750, 1_100, 1_500];
 /// How long a focus request may take to show up in the focused element.
 pub const CONFIRM_WINDOW_MS: u64 = 1_600;
 
@@ -120,17 +338,22 @@ enum Context {
     Unavailable,
 }
 
-/// Where keyboard focus is now, relative to the window and the composer.
-fn context<B: FocusBackend>(b: &mut B, focused: B::El, window: &B::El, target: &B::El) -> Context {
+/// Where keyboard focus is now, relative to the window and an optional known composer.
+fn context_opt<B: FocusBackend>(
+    b: &mut B,
+    focused: B::El,
+    window: &B::El,
+    target: Option<&B::El>,
+) -> Context {
     let mut el = focused;
-    for _ in 0..64 {
+    for _ in 0..128 {
         let Some(role) = b.role(&el) else {
             return Context::Unavailable;
         };
         if BLOCKED_ROLES.contains(&role.as_str()) || BLOCKED_SUBROLES.contains(&b.subrole(&el).as_str()) {
             return Context::Blocked;
         }
-        if &el == target {
+        if target.is_some_and(|t| &el == t) {
             return Context::Already;
         }
         if EDIT_ROLES.contains(&role.as_str()) {
@@ -147,6 +370,11 @@ fn context<B: FocusBackend>(b: &mut B, focused: B::El, window: &B::El, target: &
     Context::Unavailable
 }
 
+/// Where keyboard focus is now, relative to the window and the composer.
+fn context<B: FocusBackend>(b: &mut B, focused: B::El, window: &B::El, target: &B::El) -> Context {
+    context_opt(b, focused, window, Some(target))
+}
+
 /// One line for `logs/chat-focus.log` (ids and statuses only, never text).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FocusLogLine(pub String);
@@ -156,6 +384,7 @@ struct Pending {
     spec: Option<UiElementSpec>,
     stamp: Vec<u64>,
     started_ms: u64,
+    next_scan_ms: u64,
     scans: u32,
 }
 
@@ -204,6 +433,17 @@ impl<El: Clone + PartialEq> ChatFocusEngine<El> {
         self.bindings.remove(app);
     }
 
+    /// Cancel any in-flight app-switch focus attempt (for example when a voice take begins,
+    /// so a delayed switch scan can never write focus while an IME is recording).
+    pub fn cancel_in_flight(&mut self, now_ms: u64, log: &mut Vec<FocusLogLine>) {
+        if let Some(p) = self.pending.take() {
+            self.finish(&p.app, ChatFocusStatus::Changed, p.started_ms, now_ms, log);
+        }
+        if let Some(c) = self.confirming.take() {
+            self.finish(&c.app, ChatFocusStatus::Changed, c.started_ms, now_ms, log);
+        }
+    }
+
     /// The user switched to `app`, which is set up for chat focus. Replaces an attempt in flight.
     pub fn begin_switch<B: FocusBackend<El = El>>(
         &mut self,
@@ -213,18 +453,14 @@ impl<El: Clone + PartialEq> ChatFocusEngine<El> {
         now_ms: u64,
         log: &mut Vec<FocusLogLine>,
     ) {
-        if let Some(p) = self.pending.take() {
-            self.finish(&p.app, ChatFocusStatus::Changed, p.started_ms, now_ms, log);
-        }
-        if let Some(c) = self.confirming.take() {
-            self.finish(&c.app, ChatFocusStatus::Changed, c.started_ms, now_ms, log);
-        }
+        self.cancel_in_flight(now_ms, log);
         log.push(FocusLogLine(format!("attempt app={app} learned={}", spec.is_some())));
         self.pending = Some(Pending {
             app: app.to_string(),
             spec,
             stamp: b.input_stamp(),
             started_ms: now_ms,
+            next_scan_ms: now_ms,
             scans: 0,
         });
     }
@@ -303,6 +539,19 @@ impl<El: Clone + PartialEq> ChatFocusEngine<El> {
             return;
         }
         let out_of_time = now_ms.saturating_sub(p.started_ms) >= SWITCH_WINDOW_MS;
+        if p.scans > 0 && now_ms < p.next_scan_ms {
+            if out_of_time {
+                let missing = if p.spec.is_some() {
+                    ChatFocusStatus::Rebind
+                } else {
+                    ChatFocusStatus::ManualNeeded
+                };
+                self.finish(&p.app, missing, p.started_ms, now_ms, log);
+            } else {
+                self.pending = Some(p);
+            }
+            return;
+        }
         b.prepare(&p.app);
         let Some(window) = b.window(&p.app) else {
             if out_of_time {
@@ -328,6 +577,11 @@ impl<El: Clone + PartialEq> ChatFocusEngine<El> {
             if p.scans >= SWITCH_SCANS || out_of_time {
                 self.finish(&app, missing, p.started_ms, now_ms, log);
             } else {
+                let delay = SCAN_BACKOFF_MS
+                    .get(p.scans as usize)
+                    .copied()
+                    .unwrap_or(*SCAN_BACKOFF_MS.last().unwrap());
+                p.next_scan_ms = now_ms.saturating_add(delay);
                 self.statuses.insert(app, ChatFocusStatus::Loading);
                 self.pending = Some(p);
             }
@@ -376,29 +630,64 @@ impl<El: Clone + PartialEq> ChatFocusEngine<El> {
         spec: Option<&UiElementSpec>,
         log: &mut Vec<FocusLogLine>,
     ) -> ChatFocusStatus {
-        let status = self.voice_attempt(b, app, spec, log);
+        self.focus_for_voice_cancellable(b, app, spec, || false, log)
+    }
+
+    /// Like [`Self::focus_for_voice`], but aborts before any focus write once `cancelled()` turns
+    /// true (for example after the caller's voice-start wait timed out and injected the IME
+    /// hotkey), and cancels any in-flight switch attempt so it cannot race with the voice take.
+    pub fn focus_for_voice_cancellable<B: FocusBackend<El = El>, F: Fn() -> bool>(
+        &mut self,
+        b: &mut B,
+        app: &str,
+        spec: Option<&UiElementSpec>,
+        cancelled: F,
+        log: &mut Vec<FocusLogLine>,
+    ) -> ChatFocusStatus {
+        // Never allow an earlier switch retry to steal focus mid-voice-take.
+        self.pending = None;
+        self.confirming = None;
+        let status = self.voice_attempt(b, app, spec, &cancelled, log);
         self.statuses.insert(app.to_string(), status);
         log.push(FocusLogLine(format!("voice app={app} status={}", status.code())));
         status
     }
 
-    fn voice_attempt<B: FocusBackend<El = El>>(
+    fn voice_attempt<B: FocusBackend<El = El>, F: Fn() -> bool>(
         &mut self,
         b: &mut B,
         app: &str,
         spec: Option<&UiElementSpec>,
+        cancelled: &F,
         log: &mut Vec<FocusLogLine>,
     ) -> ChatFocusStatus {
-        if b.frontmost().as_deref() != Some(app) {
+        if cancelled() || b.frontmost().as_deref() != Some(app) {
             return ChatFocusStatus::Changed;
         }
-        b.prepare(app);
         let Some(window) = b.window(app) else {
             return ChatFocusStatus::Loading;
         };
         if b.modal(&window) {
             return ChatFocusStatus::Blocked;
         }
+        // Fast path: if keyboard focus is already inside any edit field or a blocked menu/dialog,
+        // leave it untouched immediately without walking the accessibility tree.
+        if let Some(f) = b.focused(app) {
+            let cached = self
+                .bindings
+                .get(app)
+                .and_then(|(w, t)| (w == &window).then_some(t));
+            match context_opt(b, f, &window, cached) {
+                Context::Already => return ChatFocusStatus::Already,
+                Context::Editing => return ChatFocusStatus::Editing,
+                Context::Blocked => return ChatFocusStatus::Blocked,
+                Context::Clear | Context::Unavailable => {}
+            }
+        }
+        if cancelled() {
+            return ChatFocusStatus::Changed;
+        }
+        b.prepare(app);
         let Some(target) = self.target(b, app, &window, spec, log) else {
             return if spec.is_some() {
                 ChatFocusStatus::Rebind
@@ -406,13 +695,20 @@ impl<El: Clone + PartialEq> ChatFocusEngine<El> {
                 ChatFocusStatus::ManualNeeded
             };
         };
+        if cancelled() || b.frontmost().as_deref() != Some(app) {
+            return ChatFocusStatus::Changed;
+        }
         if let Some(f) = b.focused(app) {
             match context(b, f, &window, &target) {
                 Context::Already => return ChatFocusStatus::Already,
                 Context::Editing => return ChatFocusStatus::Editing,
                 Context::Blocked => return ChatFocusStatus::Blocked,
-                Context::Clear | Context::Unavailable => {}
+                Context::Unavailable => return ChatFocusStatus::Unavailable,
+                Context::Clear => {}
             }
+        }
+        if cancelled() {
+            return ChatFocusStatus::Changed;
         }
         b.focus(&target);
         if b.is_focused(app, &target) {
@@ -622,5 +918,131 @@ mod tests {
         b.focused = 3;
         assert_eq!(e.focus_for_voice(&mut b, APP, None, &mut Vec::new()), ChatFocusStatus::Editing);
         assert_eq!(b.focus_calls, 1);
+    }
+
+    #[test]
+    fn voice_focus_fast_paths_when_already_in_edit_field_without_scanning() {
+        let (mut e, mut b) = (ChatFocusEngine::new(), fake());
+        b.composer_visible = false; // even if lookup would fail/rebind
+        b.focused = 2; // user is already inside an editable box
+        let status = e.focus_for_voice(&mut b, APP, Some(&UiElementSpec::default()), &mut Vec::new());
+        assert_eq!(status, ChatFocusStatus::Editing);
+        assert_eq!((b.discover_calls, b.focus_calls), (0, 0));
+    }
+
+    #[test]
+    fn voice_focus_honors_cancellation_and_clears_pending_switch() {
+        let (mut e, mut b) = (ChatFocusEngine::new(), fake());
+        b.window_ready = false;
+        e.begin_switch(&mut b, APP, None, 0, &mut Vec::new());
+        e.step(&mut b, 0, &mut Vec::new());
+        assert!(e.busy());
+
+        b.window_ready = true;
+        let status = e.focus_for_voice_cancellable(&mut b, APP, None, || true, &mut Vec::new());
+        assert_eq!(status, ChatFocusStatus::Changed);
+        assert!(!e.busy(), "pending switch must be cleared so it cannot fire mid-voice");
+        assert_eq!((b.discover_calls, b.focus_calls), (0, 0));
+    }
+
+    #[test]
+    fn switch_backoff_catches_lazy_electron_composer_after_two_seconds() {
+        let (mut e, mut b) = (ChatFocusEngine::new(), fake());
+        b.composer_visible = false;
+        e.begin_switch(&mut b, APP, None, 0, &mut Vec::new());
+        let mut log = Vec::new();
+        let mut t = 0u64;
+        while t < 2_000 {
+            e.step(&mut b, t, &mut log);
+            t += 150;
+        }
+        assert!(e.busy(), "should still be waiting for lazy AX tree at 2s");
+        assert!(b.discover_calls < SWITCH_SCANS, "backoff must not exhaust all scans in 300ms");
+        b.composer_visible = true;
+        run(&mut e, &mut b, t);
+        assert_eq!(e.statuses()[APP], ChatFocusStatus::Restored);
+        assert_eq!(b.focused, 2);
+    }
+
+    #[test]
+    fn composer_signature_cascade_survives_electron_dom_drift_and_never_guesses() {
+        let learned_chain = vec![
+            "AXTextField|Edit|composer-box".to_string(),
+            "AXGroup|Pane|footer".to_string(),
+            "AXGroup|Pane|chat-pane".to_string(),
+            "AXGroup|Pane|root".to_string(),
+            "AXWindow|Chrome_WidgetWin_1|".to_string(),
+        ];
+        let sig = build_composer_signature(&learned_chain, "AXTextField|Edit|composer-box|textbox", "composer-box");
+        assert!(sig.starts_with(COMPOSER_SIG_PREFIX));
+        assert!(sig.len() <= 128, "must satisfy validate_chat_focus_config limit: {}", sig.len());
+
+        // Tier 2: semantic AutomationId survives complete ancestor rewrite even alongside a search box.
+        let search = composer_candidate_from_chain(
+            &["AXTextField|Edit|search".into(), "AXWindow|Chrome_WidgetWin_1|".into()],
+            "AXTextField|Edit|search|searchbox",
+            "search",
+            "AXTextField".into(),
+            true,
+            false,
+        );
+        let drifted_composer = composer_candidate_from_chain(
+            &[
+                "AXTextField|Edit|composer-box".into(),
+                "AXTextArea|Document|web-root".into(),
+                "AXWindow|Chrome_WidgetWin_1|".into(),
+            ],
+            "AXTextField|Edit|composer-box|textbox",
+            "composer-box",
+            "AXTextField".into(),
+            true,
+            false,
+        );
+        assert_eq!(select_composer(&sig, "AXTextField", &[search.clone(), drifted_composer]), Ok(1));
+
+        // Tier 3: local 3-level tail survives outer Pane -> Document shift when no AutomationId exists.
+        let anon_chain = vec![
+            "AXTextArea|RichEdit|".to_string(),
+            "AXGroup|ComposerWrap|".to_string(),
+            "AXGroup|Footer|".to_string(),
+            "AXGroup|Pane|".to_string(),
+            "AXWindow|Chrome_WidgetWin_1|".to_string(),
+        ];
+        let anon_sig = build_composer_signature(&anon_chain, "AXTextArea|RichEdit||textbox", "");
+        let outer_shifted = composer_candidate_from_chain(
+            &[
+                "AXTextArea|RichEdit|".into(),
+                "AXGroup|ComposerWrap|".into(),
+                "AXGroup|Footer|".into(),
+                "AXTextArea|Document|".into(),
+                "AXWindow|Chrome_WidgetWin_1|".into(),
+            ],
+            "AXTextArea|RichEdit||textbox",
+            "",
+            "AXTextArea".into(),
+            true,
+            false,
+        );
+        assert_eq!(select_composer(&anon_sig, "AXTextArea", &[search.clone(), outer_shifted]), Ok(1));
+
+        // Legacy `struct:<64hex>`: rescues a drifted Electron app when the learned role is unique,
+        // but refuses to guess when two visible inputs share the same role.
+        let legacy_sig = format!("{COMPOSER_SIG_PREFIX}{}", sha256_hex(b"old-chain"));
+        let only_textarea = composer_candidate_from_chain(
+            &["AXTextArea|Document|".into(), "AXWindow|Chrome_WidgetWin_1|".into()],
+            "AXTextArea|Document||textbox",
+            "",
+            "AXTextArea".into(),
+            true,
+            false,
+        );
+        assert_eq!(
+            select_composer(&legacy_sig, "AXTextArea", &[search.clone(), only_textarea.clone()]),
+            Ok(1)
+        );
+        assert!(
+            select_composer(&legacy_sig, "AXTextArea", &[only_textarea.clone(), only_textarea]).is_err(),
+            "must refuse to guess among multiple ambiguous visible edit fields"
+        );
     }
 }

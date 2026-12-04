@@ -17,8 +17,8 @@ use crate::winusb_ops::{
 };
 use remotehub_core::model::{MouseAction, UiElementOp, UiElementSpec};
 use remotehub_runtime::{
-    AppMenuEntry, DetectedDevice, PermissionsSnapshot, PickedUiElement, PlatformBackend,
-    RunningAppInfo, WindowOp, scan_usb_devices_readonly,
+    AppMenuEntry, DetectedDevice, LaunchableAppInfo, PermissionsSnapshot, PickedUiElement,
+    PlatformBackend, RunningAppInfo, WindowOp, scan_usb_devices_readonly,
 };
 use std::collections::BTreeMap;
 use std::process::Command;
@@ -41,6 +41,172 @@ fn is_system_host_exe(exe: &str) -> bool {
         exe.to_ascii_lowercase().as_str(),
         "explorer.exe" | "applicationframehost.exe" | "shellexperiencehost.exe" | "winlogon.exe"
     )
+}
+
+/// Generic script/shell hosts whose filename alone must never match an unrelated running process
+/// during `ToggleApp` filename fallback.
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+fn is_generic_launcher_exe(exe: &str) -> bool {
+    is_system_host_exe(exe)
+        || matches!(
+            exe.to_ascii_lowercase().as_str(),
+            "cmd.exe"
+                | "powershell.exe"
+                | "pwsh.exe"
+                | "conhost.exe"
+                | "rundll32.exe"
+                | "msiexec.exe"
+                | "svchost.exe"
+                | "wscript.exe"
+                | "cscript.exe"
+                | "javaw.exe"
+                | "java.exe"
+                | "python.exe"
+                | "pythonw.exe"
+        )
+}
+
+/// Normalize a Windows executable path for reliable comparison: trims quotes/whitespace,
+/// strips `\\?\` extended-length prefixes, normalizes separators to `\`, collapses duplicate
+/// slashes, and lowercases.
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+fn normalize_win_path(raw: &str) -> String {
+    let trimmed = raw.trim().trim_matches('"').trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    let replaced = trimmed.replace('/', "\\");
+    let stripped = if let Some(rest) = replaced.strip_prefix(r"\\?\UNC\") {
+        format!(r"\\{rest}")
+    } else if let Some(rest) = replaced.strip_prefix(r"\\?\") {
+        rest.to_string()
+    } else {
+        replaced
+    };
+    let is_unc = stripped.starts_with(r"\\");
+    let mut out = String::with_capacity(stripped.len());
+    if is_unc {
+        out.push_str(r"\\");
+    }
+    let body = if is_unc { stripped.trim_start_matches('\\') } else { stripped.as_str() };
+    let mut prev_sep = false;
+    for ch in body.chars() {
+        if ch == '\\' {
+            if !prev_sep {
+                out.push('\\');
+                prev_sep = true;
+            }
+        } else {
+            out.push(ch);
+            prev_sep = false;
+        }
+    }
+    out.to_lowercase()
+}
+
+/// Extract a fallback-eligible lowercase `.exe` file name from a normalized path.
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+fn exe_basename_for_match(normalized: &str) -> Option<String> {
+    let name = normalized
+        .rsplit(['\\', '/'])
+        .next()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())?;
+    if !name.ends_with(".exe") || is_generic_launcher_exe(name) {
+        return None;
+    }
+    Some(name.to_string())
+}
+
+/// Known single-app executable renames on Windows (e.g. WeChat 3.x `WeChat.exe` -> 4.x `Weixin.exe`),
+/// checked only after exact normalized path and exact filename matching find no running window.
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+fn exe_alias_basename(exe_name: &str) -> Option<&'static str> {
+    match exe_name {
+        "wechat.exe" => Some("weixin.exe"),
+        "weixin.exe" => Some("wechat.exe"),
+        _ => None,
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+enum ExeMatchTier {
+    ExactPath,
+    SameFileName,
+    KnownAlias,
+}
+
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+fn exe_path_matches(running_norm: &str, target_norm: &str, tier: ExeMatchTier) -> bool {
+    if running_norm.is_empty() || target_norm.is_empty() {
+        return false;
+    }
+    match tier {
+        ExeMatchTier::ExactPath => running_norm == target_norm,
+        ExeMatchTier::SameFileName => {
+            let Some(target_name) = exe_basename_for_match(target_norm) else {
+                return false;
+            };
+            exe_basename_for_match(running_norm).is_some_and(|r| r == target_name)
+        }
+        ExeMatchTier::KnownAlias => {
+            let Some(target_name) = exe_basename_for_match(target_norm) else {
+                return false;
+            };
+            let Some(alias) = exe_alias_basename(&target_name) else {
+                return false;
+            };
+            exe_basename_for_match(running_norm).is_some_and(|r| r == alias)
+        }
+    }
+}
+
+/// Shortcut names that are clearly uninstallers or documentation rather than launchable apps.
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+fn is_uninstaller_shortcut_name(name: &str) -> bool {
+    let trimmed = name.trim();
+    if trimmed.is_empty() {
+        return true;
+    }
+    let low = trimmed.to_ascii_lowercase();
+    trimmed.starts_with("卸载")
+        || trimmed.contains("卸载 ")
+        || trimmed.contains("使用手册")
+        || trimmed.contains("说明文档")
+        || low.starts_with("uninstall")
+        || low.contains(" uninstall")
+        || low.contains("uninst")
+        || low.ends_with(" manual")
+        || low.ends_with(" manuals")
+        || low.ends_with(" documentation")
+        || low.ends_with(" readme")
+        || low.ends_with(" release notes")
+        || low.ends_with(" help")
+        || low == "readme"
+        || low == "license"
+}
+
+/// Hidden top-level helper/IME/IPC window classes that must never be shown when restoring a
+/// tray-minimized application.
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+fn is_hidden_helper_window_class(class: &str) -> bool {
+    if matches!(
+        class,
+        "IME"
+            | "MSCTFIME UI"
+            | "OleMainThreadWndClass"
+            | "GDI+ Hook Window Class"
+            | "Tooltips_class32"
+            | "Chrome_SystemMessageWindow"
+            | "EdgeUiInputWndClass"
+            | "CiceroUIWndFrame"
+            | "DDEMLEvent"
+    ) {
+        return true;
+    }
+    let low = class.to_ascii_lowercase();
+    low.contains("tooltip") || low.contains("messagewindow") || low.contains("msctfime")
 }
 
 #[cfg(target_os = "windows")]
@@ -67,7 +233,8 @@ mod native {
         INVALID_HANDLE_VALUE,
     };
     use windows_sys::Win32::Storage::FileSystem::{
-        CreateFileW, FILE_FLAG_OVERLAPPED, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING,
+        CreateFileW, FILE_FLAG_OVERLAPPED, FILE_SHARE_READ, FILE_SHARE_WRITE, GetFullPathNameW,
+        GetLongPathNameW, OPEN_EXISTING,
     };
     use windows_sys::Win32::System::Registry::{
         HKEY, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, KEY_READ, REG_DWORD, REG_MULTI_SZ, REG_SZ,
@@ -85,13 +252,14 @@ mod native {
     use windows_sys::Win32::UI::Shell::{
         SEE_MASK_NOCLOSEPROCESS, SHELLEXECUTEINFOW, ShellExecuteExW, ShellExecuteW,
     };
-    use windows_sys::Win32::Foundation::{BOOL, ERROR_ACCESS_DENIED, HWND, LPARAM};
+    use windows_sys::Win32::Foundation::{BOOL, ERROR_ACCESS_DENIED, HWND, LPARAM, RECT};
     use windows_sys::Win32::Graphics::Dwm::{DWMWA_CLOAKED, DwmGetWindowAttribute};
     use windows_sys::Win32::UI::WindowsAndMessaging::{
         EnumWindows, GW_OWNER, GWL_EXSTYLE, GetClassNameW, GetForegroundWindow, GetWindow,
-        GetWindowLongW, GetWindowThreadProcessId, IsIconic, IsWindowVisible, PostMessageW,
-        SW_HIDE, SW_MINIMIZE, SW_RESTORE, SW_SHOWNORMAL, SetForegroundWindow, ShowWindow,
-        ShowWindowAsync, WM_CLOSE, WS_EX_APPWINDOW, WS_EX_TOOLWINDOW,
+        GetWindowLongW, GetWindowPlacement, GetWindowRect, GetWindowTextLengthW,
+        GetWindowThreadProcessId, IsIconic, IsWindowVisible, PostMessageW, SW_HIDE, SW_MINIMIZE,
+        SW_RESTORE, SW_SHOW, SW_SHOWNORMAL, SetForegroundWindow, ShowWindow, ShowWindowAsync,
+        WINDOWPLACEMENT, WM_CLOSE, WS_EX_APPWINDOW, WS_EX_TOOLWINDOW,
     };
 
     fn to_wide(s: &str) -> Vec<u16> {
@@ -291,6 +459,32 @@ mod native {
         resolved
     }
 
+    fn expand_long_path(path: &str) -> String {
+        let wide = to_wide(path);
+        let mut full_buf = vec![0u16; 32768];
+        let full_len = unsafe {
+            GetFullPathNameW(wide.as_ptr(), full_buf.len() as u32, full_buf.as_mut_ptr(), ptr::null_mut())
+        };
+        let step1 = if full_len > 0 && (full_len as usize) < full_buf.len() {
+            String::from_utf16_lossy(&full_buf[..full_len as usize])
+        } else {
+            path.to_string()
+        };
+        let wide1 = to_wide(&step1);
+        let mut long_buf = vec![0u16; 32768];
+        let long_len =
+            unsafe { GetLongPathNameW(wide1.as_ptr(), long_buf.as_mut_ptr(), long_buf.len() as u32) };
+        if long_len > 0 && (long_len as usize) < long_buf.len() {
+            String::from_utf16_lossy(&long_buf[..long_len as usize])
+        } else {
+            step1
+        }
+    }
+
+    fn normalized_exe_path(path: &str) -> String {
+        normalize_win_path(&expand_long_path(path))
+    }
+
     fn exe_path_for_pid(pid: u32) -> Option<String> {
         unsafe {
             let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
@@ -305,10 +499,62 @@ mod native {
         }
     }
 
-    /// Application windows (v0.3.1 `WinWindows.find`) whose process runs `exe`, topmost first.
-    fn app_windows_of(exe: &str) -> Vec<(HWND, u32)> {
+    /// Strict predicate for a restorable tray-hidden top-level main window (e.g. WeChat / Weixin
+    /// closed to the notification area). Returns its area when eligible so the main window wins
+    /// over smaller hidden widgets.
+    fn tray_main_window_area(hwnd: HWND) -> Option<i64> {
+        unsafe {
+            if IsWindowVisible(hwnd) != 0 {
+                return None;
+            }
+            let ex = GetWindowLongW(hwnd, GWL_EXSTYLE) as u32;
+            if ex & WS_EX_TOOLWINDOW != 0 {
+                return None;
+            }
+            if !GetWindow(hwnd, GW_OWNER).is_null() {
+                return None;
+            }
+            let mut cloaked: u32 = 0;
+            let hr = DwmGetWindowAttribute(
+                hwnd,
+                DWMWA_CLOAKED as _,
+                (&mut cloaked as *mut u32).cast(),
+                std::mem::size_of::<u32>() as u32,
+            );
+            if hr == 0 && cloaked != 0 {
+                return None;
+            }
+            if GetWindowTextLengthW(hwnd) <= 0 {
+                return None;
+            }
+            if is_hidden_helper_window_class(&class_name(hwnd)) {
+                return None;
+            }
+            let mut r = RECT { left: 0, top: 0, right: 0, bottom: 0 };
+            let mut w = 0i64;
+            let mut h = 0i64;
+            if GetWindowRect(hwnd, &mut r) != 0 {
+                w = i64::from(r.right - r.left);
+                h = i64::from(r.bottom - r.top);
+            }
+            if w < 200 || h < 150 {
+                let mut wp: WINDOWPLACEMENT = std::mem::zeroed();
+                wp.length = std::mem::size_of::<WINDOWPLACEMENT>() as u32;
+                if GetWindowPlacement(hwnd, &mut wp) != 0 {
+                    let nr = wp.rcNormalPosition;
+                    w = i64::from(nr.right - nr.left);
+                    h = i64::from(nr.bottom - nr.top);
+                }
+            }
+            (w >= 200 && h >= 150).then_some(w.saturating_mul(h))
+        }
+    }
+
+    /// Application windows whose process matches `target_norm` at `tier`, topmost first.
+    fn app_windows_of_tier(target_norm: &str, tier: ExeMatchTier) -> Vec<(HWND, u32)> {
         struct Search {
-            exe: String,
+            target_norm: String,
+            tier: ExeMatchTier,
             pids: BTreeMap<u32, bool>,
             found: Vec<(HWND, u32)>,
         }
@@ -322,9 +568,12 @@ mod native {
             if pid == 0 {
                 return 1;
             }
-            let exe = &search.exe;
+            let target_norm = &search.target_norm;
+            let tier = search.tier;
             let matches = *search.pids.entry(pid).or_insert_with(|| {
-                exe_path_for_pid(pid).is_some_and(|p| p.to_lowercase() == *exe)
+                exe_path_for_pid(pid).is_some_and(|p| {
+                    exe_path_matches(&normalized_exe_path(&p), target_norm, tier)
+                })
             });
             if matches {
                 search.found.push((hwnd, pid));
@@ -332,12 +581,85 @@ mod native {
             1
         }
         let mut search = Search {
-            exe: exe.to_lowercase(),
+            target_norm: target_norm.to_string(),
+            tier,
             pids: BTreeMap::new(),
             found: Vec::new(),
         };
         unsafe { EnumWindows(Some(each), (&mut search as *mut Search) as LPARAM) };
         search.found
+    }
+
+    /// Restorable tray-hidden main window of a running process matching `target_norm` at `tier`.
+    fn tray_windows_of_tier(target_norm: &str, tier: ExeMatchTier) -> Vec<(HWND, u32)> {
+        struct Search {
+            target_norm: String,
+            tier: ExeMatchTier,
+            pids: BTreeMap<u32, bool>,
+            found: Vec<(HWND, u32, i64)>,
+        }
+        unsafe extern "system" fn each(hwnd: HWND, lparam: LPARAM) -> BOOL {
+            let search = unsafe { &mut *(lparam as *mut Search) };
+            let Some(area) = tray_main_window_area(hwnd) else {
+                return 1;
+            };
+            let mut pid: u32 = 0;
+            unsafe { GetWindowThreadProcessId(hwnd, &mut pid) };
+            if pid == 0 {
+                return 1;
+            }
+            let target_norm = &search.target_norm;
+            let tier = search.tier;
+            let matches = *search.pids.entry(pid).or_insert_with(|| {
+                exe_path_for_pid(pid).is_some_and(|p| {
+                    exe_path_matches(&normalized_exe_path(&p), target_norm, tier)
+                })
+            });
+            if matches {
+                search.found.push((hwnd, pid, area));
+            }
+            1
+        }
+        let mut search = Search {
+            target_norm: target_norm.to_string(),
+            tier,
+            pids: BTreeMap::new(),
+            found: Vec::new(),
+        };
+        unsafe { EnumWindows(Some(each), (&mut search as *mut Search) as LPARAM) };
+        search.found.sort_by(|a, b| b.2.cmp(&a.2));
+        search.found.into_iter().map(|(h, p, _)| (h, p)).collect()
+    }
+
+    /// Find matching running windows for `exe` using ordered fallback:
+    /// visible (exact normalized path -> exe filename -> known alias), then tray-hidden main window
+    /// (same priority). Returns `(windows, from_tray)`.
+    fn find_toggle_windows(exe: &str) -> (Vec<(HWND, u32)>, bool) {
+        let target_norm = normalized_exe_path(exe);
+        if target_norm.is_empty() {
+            return (Vec::new(), false);
+        }
+        for tier in [
+            ExeMatchTier::ExactPath,
+            ExeMatchTier::SameFileName,
+            ExeMatchTier::KnownAlias,
+        ] {
+            let visible = app_windows_of_tier(&target_norm, tier);
+            if !visible.is_empty() {
+                return (visible, false);
+            }
+        }
+        for tier in [
+            ExeMatchTier::ExactPath,
+            ExeMatchTier::SameFileName,
+            ExeMatchTier::KnownAlias,
+        ] {
+            let hidden = tray_windows_of_tier(&target_norm, tier);
+            if !hidden.is_empty() {
+                return (hidden, true);
+            }
+        }
+        (Vec::new(), false)
     }
 
     /// v0.3.1 `WinWindows._activate`: a plain request first, then a short input-queue attachment
@@ -370,29 +692,37 @@ mod native {
 
     /// 打开 / 收起 App (v0.3.1 `WindowController.toggle`): not running → launch the target
     /// (shortcuts keep their arguments); in the foreground → minimize its windows; otherwise
-    /// restore and bring up its topmost window. Shortcuts are matched by the program they point at.
+    /// restore and bring up its topmost window (including tray-hidden main windows).
+    /// Shortcuts are matched by the program they point at, with normalized path → filename → alias fallback.
     pub fn toggle_app(target: &str) -> Result<(), String> {
         let exe = if target.to_ascii_lowercase().ends_with(".lnk") {
             resolve_shortcut(target)
         } else {
             Some(target.to_string())
         };
-        let windows = exe.as_deref().map(app_windows_of).unwrap_or_default();
+        let (windows, from_tray) = exe
+            .as_deref()
+            .map(find_toggle_windows)
+            .unwrap_or_else(|| (Vec::new(), false));
         let Some(&(top, _)) = windows.first() else {
             return shell_open(target);
         };
-        let fg = unsafe { GetForegroundWindow() };
-        let mut fg_pid: u32 = 0;
-        if !fg.is_null() {
-            unsafe { GetWindowThreadProcessId(fg, &mut fg_pid) };
-        }
-        if fg_pid != 0 && windows.iter().any(|&(_, pid)| pid == fg_pid) {
-            for &(hwnd, _) in &windows {
-                if unsafe { IsIconic(hwnd) } == 0 {
-                    unsafe { ShowWindowAsync(hwnd, SW_MINIMIZE) };
-                }
+        if !from_tray {
+            let fg = unsafe { GetForegroundWindow() };
+            let mut fg_pid: u32 = 0;
+            if !fg.is_null() {
+                unsafe { GetWindowThreadProcessId(fg, &mut fg_pid) };
             }
-            return Ok(());
+            if fg_pid != 0 && windows.iter().any(|&(_, pid)| pid == fg_pid) {
+                for &(hwnd, _) in &windows {
+                    if unsafe { IsIconic(hwnd) } == 0 {
+                        unsafe { ShowWindowAsync(hwnd, SW_MINIMIZE) };
+                    }
+                }
+                return Ok(());
+            }
+        } else {
+            unsafe { ShowWindowAsync(top, SW_SHOW) };
         }
         if unsafe { IsIconic(top) } != 0 {
             unsafe { ShowWindowAsync(top, SW_RESTORE) };
@@ -414,6 +744,264 @@ mod native {
             return Err("锁屏失败".to_string());
         }
         Ok(())
+    }
+
+    /// Discover launchable Windows applications by merging currently running windows,
+    /// user Desktop (including redirected OneDrive Desktop), hidden Public Desktop,
+    /// and user/common Start Menu shortcuts, deduplicated by normalized target path.
+    pub fn list_launchable_apps() -> Vec<LaunchableAppInfo> {
+        use std::collections::HashSet;
+        use std::path::{Path, PathBuf};
+        use windows::Win32::System::Com::{
+            CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx,
+            CoTaskMemFree, CoUninitialize, IPersistFile, STGM_READ,
+        };
+        use windows::Win32::UI::Shell::{
+            FOLDERID_CommonPrograms, FOLDERID_Desktop, FOLDERID_Programs, FOLDERID_PublicDesktop,
+            IShellLinkW, KF_FLAG_DEFAULT, SHGetKnownFolderPath, ShellLink,
+        };
+        use windows::core::{GUID, HSTRING, Interface};
+
+        fn known_folder(id: &GUID) -> Option<PathBuf> {
+            unsafe {
+                let raw = SHGetKnownFolderPath(id, KF_FLAG_DEFAULT, None).ok()?;
+                let s = raw.to_string().ok();
+                CoTaskMemFree(Some(raw.0.cast()));
+                s.filter(|p| !p.trim().is_empty()).map(PathBuf::from)
+            }
+        }
+
+        fn collect_shortcuts(dir: &Path, depth: usize, out: &mut Vec<(String, PathBuf)>) {
+            if out.len() >= 600 {
+                return;
+            }
+            let Ok(entries) = std::fs::read_dir(dir) else {
+                return;
+            };
+            for entry in entries.flatten() {
+                if out.len() >= 600 {
+                    break;
+                }
+                let path = entry.path();
+                let Ok(ft) = entry.file_type() else { continue };
+                if ft.is_dir() && depth > 0 {
+                    collect_shortcuts(&path, depth - 1, out);
+                    continue;
+                }
+                if !ft.is_file() {
+                    continue;
+                }
+                let is_lnk = path
+                    .extension()
+                    .and_then(|e| e.to_str())
+                    .is_some_and(|e| e.eq_ignore_ascii_case("lnk"));
+                if !is_lnk {
+                    continue;
+                }
+                let Some(stem) = path.file_stem().and_then(|s| s.to_str()) else {
+                    continue;
+                };
+                if is_uninstaller_shortcut_name(stem) {
+                    continue;
+                }
+                out.push((stem.trim().to_string(), path));
+            }
+        }
+
+        // 1. Collect running visible application windows (excluding self and generic hosts).
+        struct RunningSearch {
+            self_pid: u32,
+            seen_pids: HashSet<u32>,
+            paths: Vec<String>,
+        }
+        unsafe extern "system" fn enum_running(hwnd: HWND, lparam: LPARAM) -> BOOL {
+            let s = unsafe { &mut *(lparam as *mut RunningSearch) };
+            if !is_app_window(hwnd) {
+                return 1;
+            }
+            let mut pid: u32 = 0;
+            unsafe { GetWindowThreadProcessId(hwnd, &mut pid) };
+            if pid == 0 || pid == s.self_pid || !s.seen_pids.insert(pid) {
+                return 1;
+            }
+            if let Some(p) = exe_path_for_pid(pid) {
+                let norm = normalize_win_path(&p);
+                if exe_basename_for_match(&norm).is_some() {
+                    s.paths.push(p);
+                }
+            }
+            1
+        }
+        let mut running = RunningSearch {
+            self_pid: std::process::id(),
+            seen_pids: HashSet::new(),
+            paths: Vec::new(),
+        };
+        unsafe { EnumWindows(Some(enum_running), (&mut running as *mut RunningSearch) as LPARAM) };
+
+        let running_norms: HashSet<String> = running
+            .paths
+            .iter()
+            .map(|p| normalized_exe_path(p))
+            .filter(|p| !p.is_empty())
+            .collect();
+        let running_names: HashSet<String> = running_norms
+            .iter()
+            .filter_map(|p| exe_basename_for_match(p))
+            .collect();
+
+        // Keyed by normalized launch path -> (priority, LaunchableAppInfo).
+        // Lower priority number wins when merging duplicates (desktop > start_menu > running raw exe).
+        let mut merged: BTreeMap<String, (u8, LaunchableAppInfo)> = BTreeMap::new();
+        let mut insert_item = |key: String, rank: u8, name: String, path: String, source: &str| {
+            if key.is_empty() || name.is_empty() || path.is_empty() {
+                return;
+            }
+            if name.eq_ignore_ascii_case("10RemoteHub") {
+                return;
+            }
+            match merged.get_mut(&key) {
+                Some((existing_rank, existing)) => {
+                    if rank < *existing_rank {
+                        *existing_rank = rank;
+                        existing.name = name;
+                        existing.path = path;
+                    }
+                    if source == "running" {
+                        existing.source = "running".to_string();
+                    }
+                }
+                None => {
+                    merged.insert(
+                        key,
+                        (
+                            rank,
+                            LaunchableAppInfo {
+                                name,
+                                path,
+                                source: source.to_string(),
+                            },
+                        ),
+                    );
+                }
+            }
+        };
+
+        // 2. Scan Desktop (personal + hidden Public Desktop) and Start Menu shortcuts in one COM scope.
+        let init = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
+        let link: Option<IShellLinkW> =
+            unsafe { CoCreateInstance(&ShellLink, None, CLSCTX_INPROC_SERVER) }.ok();
+        let persist: Option<IPersistFile> = link.as_ref().and_then(|l| l.cast().ok());
+
+        let resolve_lnk_with_args = |lnk: &Path| -> Option<(String, bool)> {
+            let (l, pf) = (link.as_ref()?, persist.as_ref()?);
+            let lnk_str = lnk.to_str()?;
+            unsafe { pf.Load(&HSTRING::from(lnk_str), STGM_READ) }.ok()?;
+            let mut path_buf = vec![0u16; 32768];
+            unsafe { l.GetPath(&mut path_buf, ptr::null_mut(), 0) }.ok()?;
+            let target = from_wide_nul(&path_buf);
+            let mut args_buf = vec![0u16; 2048];
+            let has_args = unsafe { l.GetArguments(&mut args_buf) }
+                .ok()
+                .map(|()| !from_wide_nul(&args_buf).trim().is_empty())
+                .unwrap_or(false);
+            Some((target, has_args))
+        };
+
+        let mut sources: Vec<(PathBuf, usize, u8, &str)> = Vec::new();
+        if let Some(d) = known_folder(&FOLDERID_Desktop) {
+            sources.push((d, 0, 1, "desktop"));
+        }
+        if let Some(d) = known_folder(&FOLDERID_PublicDesktop) {
+            sources.push((d, 0, 1, "desktop"));
+        }
+        if let Some(d) = known_folder(&FOLDERID_Programs) {
+            sources.push((d, 2, 2, "start_menu"));
+        }
+        if let Some(d) = known_folder(&FOLDERID_CommonPrograms) {
+            sources.push((d, 2, 2, "start_menu"));
+        }
+
+        for (dir, depth, rank, src_label) in sources {
+            let mut lnks = Vec::new();
+            collect_shortcuts(&dir, depth, &mut lnks);
+            for (name, lnk_path) in lnks {
+                let lnk_str = lnk_path.to_string_lossy().to_string();
+                let resolved = resolve_lnk_with_args(&lnk_path);
+                let (launch_path, norm_key, is_running) = match resolved {
+                    Some((target, has_args)) if !target.trim().is_empty() => {
+                        let norm_t = normalized_exe_path(&target);
+                        if !norm_t.ends_with(".exe") {
+                            continue;
+                        }
+                        if is_uninstaller_shortcut_name(
+                            Path::new(&target)
+                                .file_stem()
+                                .and_then(|s| s.to_str())
+                                .unwrap_or(""),
+                        ) {
+                            continue;
+                        }
+                        let base = exe_basename_for_match(&norm_t);
+                        if base.is_none() && !has_args {
+                            continue;
+                        }
+                        let active = running_norms.contains(&norm_t)
+                            || base.as_deref().is_some_and(|b| running_names.contains(b));
+                        let chosen = if !has_args && Path::new(&target).is_file() {
+                            target
+                        } else {
+                            lnk_str
+                        };
+                        let key = if has_args {
+                            normalize_win_path(&chosen)
+                        } else {
+                            norm_t
+                        };
+                        (chosen, key, active)
+                    }
+                    _ => {
+                        // Store / shell shortcuts with empty file target stay launchable via `.lnk`.
+                        let key = normalize_win_path(&lnk_str);
+                        (lnk_str, key, false)
+                    }
+                };
+                let effective_src = if is_running { "running" } else { src_label };
+                insert_item(norm_key, rank, name, launch_path, effective_src);
+            }
+        }
+
+        drop(persist);
+        drop(link);
+        if init.is_ok() {
+            unsafe { CoUninitialize() };
+        }
+
+        // 3. Add any running apps that didn't have a Desktop/Start Menu shortcut.
+        for path in running.paths {
+            let norm = normalized_exe_path(&path);
+            let stem = Path::new(&path)
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .unwrap_or("")
+                .trim()
+                .to_string();
+            insert_item(norm, 3, stem, path, "running");
+        }
+
+        let mut out: Vec<LaunchableAppInfo> = merged.into_values().map(|(_, info)| info).collect();
+        let src_order = |s: &str| match s {
+            "running" => 0u8,
+            "desktop" => 1u8,
+            "start_menu" => 2u8,
+            _ => 3u8,
+        };
+        out.sort_by(|a, b| {
+            src_order(&a.source)
+                .cmp(&src_order(&b.source))
+                .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
+        });
+        out
     }
 
     pub fn shell_open(target: &str) -> Result<(), String> {
@@ -1676,6 +2264,13 @@ impl PlatformBackend for WinPlatformBackend {
         win_list_running_apps()
     }
 
+    fn list_launchable_apps(&self) -> Vec<LaunchableAppInfo> {
+        #[cfg(target_os = "windows")]
+        return native::list_launchable_apps();
+        #[cfg(not(target_os = "windows"))]
+        Vec::new()
+    }
+
     fn list_app_menus(&self, application: &str) -> Result<Vec<AppMenuEntry>, String> {
         win_list_app_menus(application)
     }
@@ -2190,5 +2785,42 @@ mod window_op_tests {
         assert!(is_system_host_exe("explorer.exe"));
         assert!(is_system_host_exe("ApplicationFrameHost.exe"));
         assert!(!is_system_host_exe("notepad.exe"));
+    }
+
+    #[test]
+    fn toggle_app_normalizes_paths_and_matches_by_fallback_tiers() {
+        assert_eq!(
+            normalize_win_path(r#"  "\\?\C:/Program Files//Tencent/Weixin/Weixin.exe"  "#),
+            r"c:\program files\tencent\weixin\weixin.exe"
+        );
+        assert_eq!(
+            normalize_win_path(r"\\?\UNC\server\share\App\Foo.EXE"),
+            r"\\server\share\app\foo.exe"
+        );
+
+        let target = normalize_win_path(r"C:\Program Files\Tencent\Weixin\Weixin.exe");
+        let versioned = normalize_win_path(r"C:\Program Files\Tencent\Weixin\4.0.3.36\Weixin.exe");
+        let wechat3 = normalize_win_path(r"D:\Program Files (x86)\Tencent\WeChat\WeChat.exe");
+
+        assert!(exe_path_matches(&target, &target, ExeMatchTier::ExactPath));
+        assert!(!exe_path_matches(&versioned, &target, ExeMatchTier::ExactPath));
+        assert!(exe_path_matches(&versioned, &target, ExeMatchTier::SameFileName));
+        assert!(!exe_path_matches(&wechat3, &target, ExeMatchTier::SameFileName));
+        assert!(exe_path_matches(&wechat3, &target, ExeMatchTier::KnownAlias));
+
+        // Generic hosts and non-exe targets must never filename-match unrelated processes.
+        assert_eq!(exe_basename_for_match(r"c:\windows\explorer.exe"), None);
+        assert_eq!(exe_basename_for_match(r"c:\windows\system32\cmd.exe"), None);
+        assert_eq!(exe_basename_for_match(r"d:\docs\projects"), None);
+        assert!(is_hidden_helper_window_class("Chrome_SystemMessageWindow"));
+        assert!(is_hidden_helper_window_class("MSCTFIME UI"));
+        assert!(!is_hidden_helper_window_class("WeChatMainWndForPC"));
+
+        assert!(is_uninstaller_shortcut_name("卸载 微信"));
+        assert!(is_uninstaller_shortcut_name("Uninstall Listary"));
+        assert!(is_uninstaller_shortcut_name("Python 3.12 Manuals"));
+        assert!(!is_uninstaller_shortcut_name("微信"));
+        assert!(!is_uninstaller_shortcut_name("WorkBuddy"));
+        assert!(!is_uninstaller_shortcut_name("Visual Studio Code"));
     }
 }

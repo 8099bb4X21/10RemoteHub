@@ -14,7 +14,7 @@ param(
 
 $ErrorActionPreference = "Stop"
 
-$PkgVersion = "1.0.0-alpha.57"
+$PkgVersion = "1.0.0-alpha.58"
 $VbCableUrl = "https://download.vb-audio.com/Download_CABLE/VBCABLE_Driver_Pack45.zip"
 $VbCableExpectedSha256 = "b950e39f01af1d04ea623c8f6d8eb9b6ea5c477c637295fabf20631c85116bfb"
 
