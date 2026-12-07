@@ -443,7 +443,7 @@ fn gestures_and_holds_are_deterministic_and_bounded() {
 #[test]
 fn nine_key_lookup_matches_python_golden_vectors_on_real_dictionary() {
     let dict_path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("../../../desktop/remotehub/assets/pinyin-simp-dictionary.txt");
+        .join("../../apps/desktop/src-tauri/resources/pinyin-simp-dictionary.txt");
     let dict = PinyinDictionary::from_path(&dict_path).expect("load bundled dictionary");
 
     let top5 = |q: &str| -> Vec<(String, usize)> {

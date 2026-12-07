@@ -417,14 +417,6 @@ impl SuppressionFilter {
         }
     }
 
-    pub fn release_device(&mut self, is_remote: bool) {
-        if is_remote {
-            self.remote_held.clear();
-        } else {
-            self.other_held.clear();
-        }
-    }
-
     /// Forget that one key is still held by the remote.
     ///
     /// Used when a key-up was swallowed without ever producing a Raw Input record (the release is
