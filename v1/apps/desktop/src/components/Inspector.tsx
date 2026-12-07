@@ -466,12 +466,15 @@ export function Inspector({
               ariaLabel="录制按键或组合键"
               keys={savedAction.kind === "shortcut" ? (savedAction.keys ?? []) : []}
               platform={platform}
-              allowModifierOnly={false}
+              allowModifierOnly={true}
               onRecorded={(chord) => {
                 setDraftChip(null);
                 onAssignAction(gesture, { kind: "shortcut", keys: chord });
               }}
             />
+            <div className="rh-card-caption">
+              支持只按修饰键的组合，例如 Ctrl + Shift 切换输入法。
+            </div>
           </div>
         )}
 

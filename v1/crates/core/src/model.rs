@@ -622,7 +622,7 @@ impl Action {
             | Self::CheatSheet
             | Self::CycleProfile
             | Self::RepeatSingle => Ok(()),
-            Self::Shortcut { keys } => validate_keys(keys, false, platform),
+            Self::Shortcut { keys } => validate_keys(keys, true, platform),
             Self::Common { target } => {
                 if !is_valid_common_target(target) {
                     return Err(ModelError::Validation("请选择常见操作".to_string()));

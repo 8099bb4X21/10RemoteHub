@@ -2387,3 +2387,15 @@ fn mouse_move_serde_and_opener_conflict_validation() {
     };
     assert!(dup.validate(Some("darwin")).is_err());
 }
+
+#[test]
+fn shortcut_action_allows_modifier_only_chords_for_ime_switch() {
+    let ctrl_shift = Action::Shortcut {
+        keys: vec!["ctrl".into(), "shift".into()],
+    };
+    ctrl_shift.validate(Some("win32")).unwrap();
+    ctrl_shift.validate(Some("darwin")).unwrap();
+
+    let empty = Action::Shortcut { keys: vec![] };
+    assert!(empty.validate(None).is_err());
+}

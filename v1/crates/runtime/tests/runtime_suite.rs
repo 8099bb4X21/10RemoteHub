@@ -4143,3 +4143,32 @@ fn app_switcher_probes_os_state_releases_on_uipi_block_and_external_close() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn modifier_only_shortcut_can_switch_input_method() {
+    let dir = std::env::temp_dir().join(format!("rh-ime-shortcut-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let platform = MockPlatform::default();
+    let mut library = sample_library();
+    library.remotes[0].profiles[0].buttons[0].action = Action::Shortcut {
+        keys: vec!["ctrl".into(), "shift".into()],
+    };
+    library.validate(Some("win32")).unwrap();
+
+    let mut engine = RuntimeEngine::new(dir.clone(), None);
+    engine.set_library(library, &platform).unwrap();
+    let _ = platform.take();
+
+    engine.handle_source_event(
+        SourceEvent::Key {
+            trigger: "hid:7:40".into(),
+            down: true,
+            raw_packet: None,
+        },
+        100,
+        &platform,
+    );
+    assert_eq!(platform.take(), vec!["tap:ctrl+shift"]);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
