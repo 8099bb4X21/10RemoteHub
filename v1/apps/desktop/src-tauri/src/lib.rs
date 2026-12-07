@@ -4023,6 +4023,9 @@ fn run_desktop(config_dir_override: Option<PathBuf>, start_hidden: bool, _mappin
             }
             #[cfg(target_os = "windows")]
             {
+                // Virtual HID (WinUHid) is the preferred injection backend: some IMEs (豆包/千问)
+                // ignore SendInput because Windows marks those events injected. Load it once.
+                let _ = remotehub_hal_windows::win_uhid::ensure_init();
                 let eng_hid = Arc::clone(&rt.engine);
                 let plat_hid = Arc::clone(&rt.platform);
                 let app_hid = handle.clone();

@@ -51,6 +51,8 @@ ts=1796433271.957 utc=12:34:31.957 thread=remotehub-tick level=INFO event=inject
 | `inject_ok` | debug | 每次注入 | `op=tap/send/media/text/mouse...`、`fg`、`mods` |
 | `inject_partial` | warn | 部分事件被拒 | `want`、`sent` |
 | `inject_fail` | warn | `SendInput` 返回 0 | `err`、`fg`、`mods`（通常 UIPI 或前台线程拒绝输入） |
+| `uhid_ready` / `uhid_unavailable` | info/warn | 启动或首次注入 | 虚拟 HID（WinUHid）是否可用；不可用时自动回退 SendInput |
+| `uhid_fallback` | debug | 每次注入 | 虚拟 HID 提交失败的原因，随后走 SendInput |
 | `tap_keys` / `send_keys` / `type_text` / `send_media` | debug/info | 注入前 | 输出的键名、是否走 Alt 慢路径；文本只记 `shape=len=.. lines=..` |
 | `fg_change` | debug | 每 400 ms 轮询 | `from` → `to`：应用层与「前台是谁」相关问题的证据 |
 | `suppress_sync` | debug | 配置/遥控器变化 | 监听的设备数、被吞的触发键数 |
@@ -136,3 +138,14 @@ ts=1796433271.957 utc=12:34:31.957 thread=remotehub-tick level=INFO event=inject
 | `crates/hal-windows/src/win_fg.rs` | 前台进程、完整性级别、修饰键状态快照 |
 | `crates/runtime/src/engine.rs` | `button` / `engine_skip` / `action` / `action_error` / `fg_change` |
 | `apps/desktop/src-tauri/src/lib.rs` | 初始化、托盘开关、`set_debug_trace` 命令 |
+
+## 11. 虚拟 HID 注入（WinUHid）
+
+- 目的：豆包/千问等输入法会忽略 `SendInput`（Windows 标记为注入事件），虚拟 HID 键盘在系统里是真实
+  键盘设备，输入法会正常响应。
+- 依赖：`WinUHid.dll`（随安装包放在 `winuhid/WinUHid.dll`，MIT，见同目录 LICENSE）+
+  已安装的 WinUHid 驱动；驱动缺失时自动回退 `SendInput`，功能不受影响。
+- 覆盖范围：所有按键/组合键/按住/媒体键注入；文本仍走 Unicode/剪贴板（HID 无法直接输入任意 Unicode）。
+- 关闭方式：环境变量 `REMOTEHUB_INJECT=sendinput`（例如某些游戏只接受 SendInput 时）。
+- 关键实现：`crates/hal-windows/src/win_uhid.rs`（键盘 + Consumer 两个设备、held 计数、
+  修饰键分步、结束时全零报告防止 Win/Alt 粘滞）。

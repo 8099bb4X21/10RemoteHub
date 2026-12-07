@@ -16,6 +16,7 @@ pub mod win_fg;
 pub mod win_hid_live;
 pub mod win_keys;
 pub mod win_uia;
+pub mod win_uhid;
 pub mod winusb_ops;
 
 pub use raw_input::{

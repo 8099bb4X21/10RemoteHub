@@ -55,7 +55,9 @@
       "resources/COPYING.LGPLv2.1",
       "resources/NOTICE-bt-dongle-firmware.txt",
       "resources/THIRD_PARTY_NOTICES.txt",
-      "resources/RemoteHub-BluetoothLogging.mobileconfig"
+      "resources/RemoteHub-BluetoothLogging.mobileconfig",
+      "resources/winuhid/WinUHid.dll",
+      "resources/winuhid/LICENSE-WinUHid"
     ],
     "icon": [
       "icons/32x32.png",

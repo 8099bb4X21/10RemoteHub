@@ -110,6 +110,13 @@ pub fn win_vk_for_trigger(trigger: &str) -> Option<(u16, bool /* extended */)> {
     Some(pair)
 }
 
+/// `REMOTEHUB_INJECT=sendinput` forces the legacy path (some games reject virtual HID devices).
+fn uhid_allowed() -> bool {
+    !std::env::var("REMOTEHUB_INJECT")
+        .map(|value| value.eq_ignore_ascii_case("sendinput"))
+        .unwrap_or(false)
+}
+
 pub fn win_media_vk(op: &str) -> Option<u16> {
     match op {
         "mute" => Some(0xAD),
@@ -213,6 +220,16 @@ mod native {
     }
 
     pub fn send_keys(keys: &[String], down: bool) -> Result<(), String> {
+        if uhid_allowed() {
+            match crate::win_uhid::send_keys(keys, down) {
+                Ok(()) => return Ok(()),
+                Err(err) => trace_log!(
+                    TraceLevel::Debug, "uhid_fallback",
+                    "op" => "send",
+                    "reason" => err
+                ),
+            }
+        }
         let mut batch = Vec::with_capacity(keys.len());
         let ordered: Vec<&String> = if down {
             keys.iter().collect()
@@ -243,6 +260,16 @@ mod native {
     }
 
     pub fn tap_keys(keys: &[String]) -> Result<(), String> {
+        if uhid_allowed() {
+            match crate::win_uhid::tap_keys(keys, 30) {
+                Ok(()) => return Ok(()),
+                Err(err) => trace_log!(
+                    TraceLevel::Debug, "uhid_fallback",
+                    "op" => "tap",
+                    "reason" => err
+                ),
+            }
+        }
         let mut parsed = Vec::with_capacity(keys.len());
         for k in keys {
             parsed.push(win_vk_code(k).ok_or_else(|| format!("Windows 不支持此按键：{k}"))?);
@@ -286,6 +313,16 @@ mod native {
     }
 
     pub fn send_media(op: &str) -> Result<(), String> {
+        if uhid_allowed() {
+            match crate::win_uhid::send_media(op) {
+                Ok(()) => return Ok(()),
+                Err(err) => trace_log!(
+                    TraceLevel::Debug, "uhid_fallback",
+                    "op" => "media",
+                    "reason" => err
+                ),
+            }
+        }
         let vk = win_media_vk(op).ok_or_else(|| format!("未知媒体操作：{op}"))?;
         trace_log!(TraceLevel::Debug, "send_media", "op" => op);
         let batch = [key_input(vk, true, true), key_input(vk, true, false)];
