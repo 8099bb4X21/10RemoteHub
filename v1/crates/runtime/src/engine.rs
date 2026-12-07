@@ -1784,6 +1784,9 @@ impl RuntimeEngine {
                         notes.push(UiNotification::LibraryChanged);
                     }
                 }
+                let exclusive_source = raw_packet
+                    .as_ref()
+                    .is_some_and(|pkt| pkt.transport == "usb_direct");
                 if down && self.uses_app_layers() {
                     // The tick only polls the front app every ~0.4 s: a key pressed right after
                     // switching apps must already get that app's layer.
@@ -1791,7 +1794,14 @@ impl RuntimeEngine {
                         self.update_foreground_app_with_platform(Some(fg), platform);
                     }
                 }
-                voice_cmd = self.handle_key_trigger(&trigger, down, now_ms, platform, &mut notes);
+                voice_cmd = self.handle_key_trigger(
+                    &trigger,
+                    down,
+                    now_ms,
+                    platform,
+                    &mut notes,
+                    exclusive_source,
+                );
             }
         }
 
@@ -2185,6 +2195,7 @@ impl RuntimeEngine {
         now_ms: u64,
         platform: &dyn PlatformBackend,
         notes: &mut Vec<UiNotification>,
+        exclusive_source: bool,
     ) -> Option<bool> {
         let (remote_clone, eff_btn, layer_name) = {
             let Some((remote, profile)) = self.active_remote_and_profile() else {
@@ -2265,6 +2276,14 @@ impl RuntimeEngine {
             configured,
             layer_name,
         });
+
+        // Exclusive reading (WinUSB) means Windows never sees this key. An unmapped button must
+        // still keep its original system behaviour, so re-inject the physical key instead of
+        // dropping it silently.
+        if !configured && exclusive_source {
+            let _ = platform.pass_through_trigger(trigger, down);
+            return None;
+        }
 
         // 0. Back key aborts any in-flight async multi-step macro cleanly
         if down && self.pending_macro.is_some() && eff_btn.role == "back" {

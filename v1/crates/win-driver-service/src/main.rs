@@ -58,6 +58,10 @@ struct Args {
     /// Optional target USB Product ID in hex (e.g. 0602 or B761)
     #[arg(long)]
     pid: Option<String>,
+    /// Bind one specific interface of the target (e.g. `2` for `MI_02`, the keyboard collection).
+    /// Without it, `0416:0602` keeps its MI_03+MI_04 rule and other devices keep the MI_00 rule.
+    #[arg(long)]
+    interface: Option<u8>,
     /// Explicitly restore every `10RemoteHubManaged=1` device (NSIS uninstaller only)
     #[arg(long)]
     all_managed: bool,
@@ -258,6 +262,7 @@ fn select_takeover_targets<F>(
     requested_instance: Option<&str>,
     vid: Option<u16>,
     pid: Option<u16>,
+    requested_interface: Option<u8>,
     best_effort: bool,
     parent_of: F,
 ) -> Result<TakeoverSelection, String>
@@ -314,7 +319,7 @@ where
         if !best_effort {
             return Err("未指定目标 USB 设备，请在界面中选择具体遥控器或外接设备后再切换。".to_string());
         }
-        return select_takeover_targets(present_usb, None, Some(0x0416), Some(0x0602), true, parent_of);
+        return select_takeover_targets(present_usb, None, Some(0x0416), Some(0x0602), None, true, parent_of);
     };
 
     let filter = format!("VID_{v:04X}&PID_{p:04X}");
@@ -325,7 +330,14 @@ where
         .cloned()
         .collect();
 
-    let candidates: Vec<String> = if is_0416 {
+    let candidates: Vec<String> = if let Some(iface) = requested_interface {
+        // Explicit interface (used for exclusive keyboard reading: `--interface 2` → MI_02).
+        let needle = format!("&MI_{iface:02X}");
+        matches
+            .into_iter()
+            .filter(|id| id.to_ascii_uppercase().contains(&needle))
+            .collect()
+    } else if is_0416 {
         matches
             .into_iter()
             .filter(|id| {
@@ -951,6 +963,7 @@ fn main() -> ExitCode {
                 args.instance.as_deref(),
                 vid,
                 pid,
+                args.interface,
                 args.best_effort,
                 |id| backend.parent_instance_id(id),
             ) {
@@ -1315,6 +1328,33 @@ mod tests {
         }
     }
 
+    /// 2026-12-07: exclusive keyboard reading needs ONE exact interface (`MI_02`), never the MI_00
+    /// rule that the Bluetooth-dongle path uses.
+    #[test]
+    fn explicit_interface_selects_only_that_composite_child() {
+        let present = vec![
+            r"USB\VID_1915&PID_1025\6&17563275&0&4".to_string(),
+            r"USB\VID_1915&PID_1025&MI_00\7&1&0&0000".to_string(),
+            r"USB\VID_1915&PID_1025&MI_02\7&1&0&0002".to_string(),
+            r"USB\VID_1915&PID_1025&MI_03\7&1&0&0003".to_string(),
+        ];
+        let (targets, pair) = select_takeover_targets(
+            &present,
+            None,
+            Some(0x1915),
+            Some(0x1025),
+            Some(2),
+            false,
+            |_| None,
+        )
+        .unwrap();
+        assert_eq!(pair, Some((0x1915, 0x1025)));
+        assert_eq!(
+            targets,
+            vec![r"USB\VID_1915&PID_1025&MI_02\7&1&0&0002".to_string()]
+        );
+    }
+
     #[test]
     fn takeover_and_restore_strictly_scope_to_selected_instance_and_refuse_unscoped() {
         let present = vec![
@@ -1325,11 +1365,11 @@ mod tests {
         ];
 
         // 1. Unscoped interactive takeover MUST be refused
-        assert!(select_takeover_targets(&present, None, None, None, false, mock_parent).is_err());
+        assert!(select_takeover_targets(&present, None, None, None, None, false, mock_parent).is_err());
 
         // 2. Two plugged-in 0416:0602 devices without --instance MUST be refused interactively
         assert!(
-            select_takeover_targets(&present, None, Some(0x0416), Some(0x0602), false, mock_parent)
+            select_takeover_targets(&present, None, Some(0x0416), Some(0x0602), None, false, mock_parent)
                 .is_err()
         );
 
@@ -1339,6 +1379,7 @@ mod tests {
             Some("USB\\VID_0416&PID_0602\\PORTA"),
             Some(0x0416),
             Some(0x0602),
+            None,
             false,
             mock_parent,
         )
@@ -1504,6 +1545,7 @@ mod tests {
             None,
             Some(0x0416),
             Some(0x0602),
+            None,
             true,
             mock_parent,
         )

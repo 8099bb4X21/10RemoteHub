@@ -62,6 +62,54 @@ pub fn win_vk_code(name: &str) -> Option<(u16, bool /* extended */)> {
     Some(pair)
 }
 
+/// Virtual-key code for a HID keyboard usage (`hid:7:<usage>`), for exclusive pass-through.
+///
+/// Only the keys a remote typically carries are listed; anything else is left to the engine
+/// (no injection) instead of guessing.
+pub fn win_vk_for_trigger(trigger: &str) -> Option<(u16, bool /* extended */)> {
+    let usage: u32 = trigger.strip_prefix("hid:7:")?.parse().ok()?;
+    let pair = match usage {
+        0x04..=0x1D => (0x41 + (usage - 0x04) as u16, false), // a-z
+        0x1E..=0x26 => (0x31 + (usage - 0x1E) as u16, false), // 1-9
+        0x27 => (0x30, false),                                 // 0
+        0x28 => (0x0D, false),                                 // Enter
+        0x29 => (0x1B, false),                                 // Esc
+        0x2A => (0x08, false),                                 // Backspace
+        0x2B => (0x09, false),                                 // Tab
+        0x2C => (0x20, false),                                 // Space
+        0x2D => (0xBD, false),
+        0x2E => (0xBB, false),
+        0x2F => (0xDB, false),
+        0x30 => (0xDD, false),
+        0x31 => (0xDC, false),
+        0x33 => (0xBA, false),
+        0x34 => (0xDE, false),
+        0x35 => (0xC0, false),
+        0x36 => (0xBC, false),
+        0x37 => (0xBE, false),
+        0x38 => (0xBF, false),
+        0x39 => (0x14, false),                                 // CapsLock
+        0x3A..=0x45 => (0x70 + (usage - 0x3A) as u16, false),  // F1-F12
+        0x46 => (0x2C, true),                                  // PrintScreen
+        0x47 => (0x91, false),                                 // ScrollLock
+        0x48 => (0x13, false),                                 // Pause
+        0x49 => (0x2D, true),                                  // Insert
+        0x4A => (0x24, true),                                  // Home
+        0x4B => (0x21, true),                                  // PageUp
+        0x4C => (0x2E, true),                                  // Delete
+        0x4D => (0x23, true),                                  // End
+        0x4E => (0x22, true),                                  // PageDown
+        0x4F => (0x27, true),                                  // Right
+        0x50 => (0x25, true),                                  // Left
+        0x51 => (0x28, true),                                  // Down
+        0x52 => (0x26, true),                                  // Up
+        0x53 => (0x90, false),                                 // NumLock
+        0x65 => (0x5D, true),                                  // Menu
+        _ => return None,
+    };
+    Some(pair)
+}
+
 pub fn win_media_vk(op: &str) -> Option<u16> {
     match op {
         "mute" => Some(0xAD),
@@ -242,6 +290,22 @@ mod native {
         trace_log!(TraceLevel::Debug, "send_media", "op" => op);
         let batch = [key_input(vk, true, true), key_input(vk, true, false)];
         send_inputs(&batch, "media")
+    }
+
+    /// Re-inject a physical key that has no configured action (exclusive reading only).
+    ///
+    /// While a receiver's keyboard interface is on WinUSB, Windows never sees its keys; without
+    /// this, every unmapped button (arrows, OK, PgUp/PgDn...) would stop working entirely.
+    pub fn pass_through(trigger: &str, down: bool) -> Result<(), String> {
+        let Some((vk, extended)) = win_vk_for_trigger(trigger) else {
+            return Ok(());
+        };
+        trace_log!(
+            TraceLevel::Debug, "pass_through",
+            "trigger" => trigger,
+            "down" => down
+        );
+        send_inputs(&[key_input(vk, extended, down)], "passthrough")
     }
 
     pub fn scroll(up: bool) -> Result<(), String> {
@@ -452,6 +516,18 @@ pub fn win_send_media(op: &str) -> Result<(), String> {
     }
 }
 
+pub fn win_pass_through_trigger(trigger: &str, down: bool) -> Result<(), String> {
+    #[cfg(target_os = "windows")]
+    {
+        native::pass_through(trigger, down)
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = (trigger, down);
+        Ok(())
+    }
+}
+
 pub fn win_scroll(up: bool) -> Result<(), String> {
     #[cfg(target_os = "windows")]
     {
@@ -508,5 +584,27 @@ pub fn win_type_text(text: &str, enter: bool) -> Result<(), String> {
     {
         let _ = (text, enter);
         Err("仅支持 Windows".to_string())
+    }
+}
+
+#[cfg(test)]
+mod trigger_vk_tests {
+    use super::*;
+
+    /// Exclusive reading drops every key Windows never sees; unmapped ones are re-injected from
+    /// this table, so the common remote keys must map to the same VK a physical keyboard uses.
+    #[test]
+    fn hid_usages_map_to_windows_keys_for_pass_through() {
+        assert_eq!(win_vk_for_trigger("hid:7:80"), Some((0x25, true))); // Left
+        assert_eq!(win_vk_for_trigger("hid:7:79"), Some((0x27, true))); // Right
+        assert_eq!(win_vk_for_trigger("hid:7:82"), Some((0x26, true))); // Up
+        assert_eq!(win_vk_for_trigger("hid:7:81"), Some((0x28, true))); // Down
+        assert_eq!(win_vk_for_trigger("hid:7:40"), Some((0x0D, false))); // Enter
+        assert_eq!(win_vk_for_trigger("hid:7:101"), Some((0x5D, true))); // Menu
+        assert_eq!(win_vk_for_trigger("hid:7:75"), Some((0x21, true))); // PageUp
+        assert_eq!(win_vk_for_trigger("hid:7:78"), Some((0x22, true))); // PageDown
+        assert_eq!(win_vk_for_trigger("hid:7:04"), Some((0x41, false))); // 'a'
+        assert_eq!(win_vk_for_trigger("hid:7:39"), Some((0x30, false))); // '0' (usage 39 decimal)
+        assert_eq!(win_vk_for_trigger("hid:12:233"), None); // consumer keys are not re-injected here
     }
 }

@@ -113,7 +113,20 @@ ts=1796433271.957 utc=12:34:31.957 thread=remotehub-tick level=INFO event=inject
   - `MI_03 usage=12/1 report_bytes=3` 能打开：Consumer（音量/媒体）接口可以直接读。
   - `open_failed err=5` 也说明该接口仍归系统 HID 驱动，**没有**被接管。
 
-## 9. 代码位置
+## 9. 独占键盘探针（会临时绑定驱动，结束自动还原）
+
+```bat
+"C:\Program Files\10RemoteHub\10RemoteHub.exe" --probe-exclusive-keys 1915:1025 --probe-seconds 10
+```
+
+- 自动找到该设备的 boot 键盘接口（class 3 / subclass 1 / protocol 1，即 `MI_02`）；
+- 通过管理员助手把它绑到 WinUSB（这一步之后 Windows 暂时收不到这只遥控器的按键）；
+- 用 WinUSB 读 HID 报告描述符 + 中断报文，按 `HidReports` 解码成 `hid:7:*` 的按下/抬起；
+- **无论成功失败都会自动还原驱动**；结果写入 `<配置目录>/logs/exclusive-probe.log`。
+  文件里 `stage` 表示走到哪一步（`parse` / `find_interface` / `takeover` / `done`），失败时 `error` 是原话。
+- 判读：`descriptor_parsed=true` 且按下按键时 `edges` 出现 `hid:7:80 down` 等，说明这只接收器可以做“按键独占”（方向键不再泄漏给系统）。
+
+## 10. 代码位置
 
 | 位置 | 内容 |
 |---|---|

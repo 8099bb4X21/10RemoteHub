@@ -114,6 +114,9 @@ struct LiveRuntime {
     mac_hid: Mutex<Option<remotehub_hal_macos::MacHidSharedReader>>,
     #[cfg(target_os = "windows")]
     win_hid: Mutex<Option<Arc<remotehub_hal_windows::WinRawInputReader>>>,
+    /// Exclusive keyboard reader for a receiver whose boot-keyboard interface is on WinUSB.
+    #[cfg(target_os = "windows")]
+    usb_kbd: Mutex<Option<remotehub_runtime::usb_hid_keyboard::ExclusiveKeyboardCollector>>,
     voice_dispatch_gate: Arc<Mutex<u64>>,
     stop_flag: Arc<AtomicBool>,
     quitting: Arc<AtomicBool>,
@@ -1791,14 +1794,30 @@ struct UsbReceiverState {
 }
 
 #[tauri::command(async)]
-fn usb_receiver_state() -> UsbReceiverState {
+fn usb_receiver_state(state: State<'_, LiveRuntime>) -> UsbReceiverState {
     #[cfg(target_os = "windows")]
     {
-        let (present, taken_over) = remotehub_hal_windows::usb_receiver_0416_state();
+        use remotehub_core::model::ConnectionTransport;
+        let (vendor, product) = {
+            let library = state.engine.lock_ok().library.clone();
+            library
+                .active_remote()
+                .and_then(|remote| {
+                    remote
+                        .connections
+                        .iter()
+                        .find(|c| c.transport == ConnectionTransport::Usb)
+                        .map(|c| (c.vendor, c.product))
+                })
+                .unwrap_or((0x0416, 0x0602))
+        };
+        let (present, taken_over) =
+            remotehub_hal_windows::win_backend::usb_receiver_state_for(vendor, product);
         UsbReceiverState { present, taken_over }
     }
     #[cfg(not(target_os = "windows"))]
     {
+        let _ = state;
         UsbReceiverState { present: false, taken_over: false }
     }
 }
@@ -2165,7 +2184,20 @@ async fn trigger_exclusive_takeover(
     })
     .await;
     remotehub_runtime::set_usb0416_paused(false);
-    result.map_err(|e| format!("驱动切换任务异常中断：{e}"))?
+    let text = result.map_err(|e| format!("驱动切换任务异常中断：{e}"))??;
+    #[cfg(target_os = "windows")]
+    if enable {
+        if let (Some(v), Some(p)) = (vendor, product) {
+            if (v, p) != (0x0416, 0x0602)
+                && remotehub_runtime::usb_hid_keyboard::find_boot_keyboard_interface(v, p).is_some()
+            {
+                return Ok(format!(
+                    "{text}。这只接收器现在由 App 独占读取按键，请重启 10RemoteHub 生效"
+                ));
+            }
+        }
+    }
+    Ok(text)
 }
 
 #[tauri::command(async)]
@@ -3245,6 +3277,136 @@ pub fn run_list_devices() {
     println!("{}", serde_json::to_string_pretty(&out).unwrap_or_default());
 }
 
+/// `10RemoteHub --probe-exclusive-keys 1915:1025`: bind the boot-keyboard interface to WinUSB,
+/// read it via WinUSB for a few seconds, then **restore the driver**.
+///
+/// This is the feasibility test for "接管后按键只触发映射动作": it proves whether the app can
+/// read the key interface at all, and shows the decoded triggers. The driver is restored even if
+/// the probe fails or panics.
+pub fn run_probe_exclusive_keys(spec: &str, seconds: u64) -> i32 {
+    #[cfg(target_os = "windows")]
+    {
+        use std::sync::Arc;
+
+        use remotehub_runtime::PlatformBackend;
+
+        struct RestoreGuard {
+            platform: Arc<dyn PlatformBackend>,
+            vendor: u16,
+            product: u16,
+            interface: u8,
+            armed: bool,
+        }
+        impl Drop for RestoreGuard {
+            fn drop(&mut self) {
+                if self.armed {
+                    let _ = self.platform.trigger_exclusive_interface_takeover(
+                        false,
+                        self.vendor,
+                        self.product,
+                        self.interface,
+                    );
+                }
+            }
+        }
+
+        // Every exit path writes this file: the release binary is GUI-subsystem, so stderr is
+        // invisible when the command is started from Explorer or a shortcut.
+        fn finish(stage: &str, error: Option<String>, payload: serde_json::Value) -> i32 {
+            let mut object = payload;
+            object["stage"] = serde_json::json!(stage);
+            let failed = error.is_some();
+            if let Some(ref error) = error {
+                object["error"] = serde_json::json!(error);
+            }
+            let text = serde_json::to_string_pretty(&object).unwrap_or_default();
+            let dir = default_config_dir().join("logs");
+            let _ = std::fs::create_dir_all(&dir);
+            let path = dir.join("exclusive-probe.log");
+            let _ = std::fs::write(&path, &text);
+            println!("{text}");
+            println!("written: {}", path.display());
+            if failed { 1 } else { 0 }
+        }
+
+        let Some((vid, pid)) = remotehub_hal_windows::hid_probe::parse_vid_pid(spec) else {
+            return finish(
+                "parse",
+                Some("用法：--probe-exclusive-keys VID:PID（十六进制，如 1915:1025）".to_string()),
+                serde_json::json!({}),
+            );
+        };
+        let Some(interface) =
+            remotehub_runtime::usb_hid_keyboard::find_boot_keyboard_interface(vid, pid)
+        else {
+            return finish(
+                "find_interface",
+                Some(format!(
+                    "没有在 {vid:04X}:{pid:04X} 上找到 boot 键盘接口（class 3/1/1）；设备可能未插入"
+                )),
+                serde_json::json!({ "vendor_product": format!("{vid:04X}:{pid:04X}") }),
+            );
+        };
+        let platform = create_platform_backend();
+        let takeover = match platform
+            .trigger_exclusive_interface_takeover(true, vid, pid, interface)
+        {
+            Ok(msg) => msg,
+            Err(err) => {
+                return finish(
+                    "takeover",
+                    Some(format!("接管 MI_{interface:02} 失败：{err}")),
+                    serde_json::json!({
+                        "vendor_product": format!("{vid:04X}:{pid:04X}"),
+                        "interface": interface,
+                    }),
+                );
+            }
+        };
+        let mut guard = RestoreGuard {
+            platform: Arc::clone(&platform),
+            vendor: vid,
+            product: pid,
+            interface,
+            armed: true,
+        };
+        // Let PnP finish re-enumerating before opening the interface.
+        std::thread::sleep(std::time::Duration::from_millis(1200));
+        let probe = remotehub_runtime::usb_hid_keyboard::probe(
+            vid,
+            pid,
+            interface,
+            seconds.clamp(1, 60),
+        );
+        let restore = match platform
+            .trigger_exclusive_interface_takeover(false, vid, pid, interface)
+        {
+            Ok(msg) => {
+                guard.armed = false;
+                msg
+            }
+            Err(err) => format!("还原失败：{err}（请在设置里点「不接管」重试）"),
+        };
+        finish(
+            "done",
+            None,
+            serde_json::json!({
+                "vendor_product": format!("{vid:04X}:{pid:04X}"),
+                "interface": interface,
+                "takeover": takeover,
+                "restore": restore,
+                "probe": probe,
+            }),
+        )
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = (spec, seconds);
+        eprintln!("该探针仅支持 Windows");
+        2
+    }
+}
+
 /// `10RemoteHub --probe-hid 1915:1025 [--probe-seconds N]`: read-only HID capability probe.
 ///
 /// Answers "can this receiver's key interface be read by the app?" **without** binding any driver:
@@ -3316,6 +3478,27 @@ pub fn run_mapping_e2e(config_dir: Option<PathBuf>) -> Result<(), String> {
     Ok(())
 }
 
+/// USB receiver whose boot-keyboard interface could be read exclusively (taken over), if any.
+///
+/// Only the active remote's USB connection is considered: an idle saved remote must not spawn a
+/// second reader.
+#[cfg(target_os = "windows")]
+fn exclusive_keyboard_target(rt: &LiveRuntime) -> Option<(u16, u16, u8)> {
+    use remotehub_core::model::ConnectionTransport;
+    let (vendor, product) = {
+        let library = rt.engine.lock_ok().library.clone();
+        let remote = library.active_remote()?;
+        let connection = remote
+            .connections
+            .iter()
+            .find(|c| c.transport == ConnectionTransport::Usb)?;
+        (connection.vendor, connection.product)
+    };
+    let interface =
+        remotehub_runtime::usb_hid_keyboard::find_boot_keyboard_interface(vendor, product)?;
+    Some((vendor, product, interface))
+}
+
 fn run_desktop(config_dir_override: Option<PathBuf>, start_hidden: bool, _mapping_e2e: bool) {
     let config_dir = config_dir_override.unwrap_or_else(default_config_dir);
     install_panic_log(&config_dir);
@@ -3373,6 +3556,8 @@ fn run_desktop(config_dir_override: Option<PathBuf>, start_hidden: bool, _mappin
         mac_hid: Mutex::new(None),
         #[cfg(target_os = "windows")]
         win_hid: Mutex::new(None),
+        #[cfg(target_os = "windows")]
+        usb_kbd: Mutex::new(None),
         voice_dispatch_gate: Arc::new(Mutex::new(0)),
         stop_flag: Arc::clone(&stop_flag),
         quitting: Arc::clone(&quitting),
@@ -3838,9 +4023,8 @@ fn run_desktop(config_dir_override: Option<PathBuf>, start_hidden: bool, _mappin
                 let vgate_hid = Arc::clone(&rt.voice_dispatch_gate);
                 let epoch_hid = rt.epoch;
                 let keys_hid = etw_keys_handle.clone();
-                let reader = Arc::new(remotehub_hal_windows::WinRawInputReader::spawn(
-                    initial_connections,
-                    move |ev| {
+                let on_hid_event: Arc<dyn Fn(SourceEvent) + Send + Sync> =
+                    Arc::new(move |ev: SourceEvent| {
                         // A key the followed remote delivered through Raw Input: the 补键组件
                         // stays silent for it.
                         if let SourceEvent::Key { down: true, raw_packet: Some(p), .. } = &ev {
@@ -3867,7 +4051,11 @@ fn run_desktop(config_dir_override: Option<PathBuf>, start_hidden: bool, _mappin
                             });
                         }
                         emit_notifications(&app_hid, notes);
-                    },
+                    });
+                let for_reader = Arc::clone(&on_hid_event);
+                let reader = Arc::new(remotehub_hal_windows::WinRawInputReader::spawn(
+                    initial_connections,
+                    move |ev| for_reader(ev),
                 ));
                 let reader_for_sup = Arc::clone(&reader);
                 win_platform.attach_suppression_sink(move |triggers| {
@@ -3881,6 +4069,30 @@ fn run_desktop(config_dir_override: Option<PathBuf>, start_hidden: bool, _mappin
                     );
                 });
                 *rt.win_hid.lock_ok() = Some(reader);
+
+                // A receiver whose boot-keyboard interface was bound to WinUSB is read here
+                // instead of Windows: its keys no longer reach the OS, so the mapped action is
+                // the only effect (no cursor movement, no double volume step).
+                if let Some((vendor, product, interface)) = exclusive_keyboard_target(&rt) {
+                    if remotehub_hal_windows::win_backend::usb_interface_is_winusb(
+                        vendor, product, interface,
+                    ) {
+                        let collector =
+                            remotehub_runtime::usb_hid_keyboard::ExclusiveKeyboardCollector::spawn(
+                                vendor,
+                                product,
+                                interface,
+                                Arc::clone(&on_hid_event),
+                            );
+                        *rt.usb_kbd.lock_ok() = Some(collector);
+                        remotehub_core::trace_log!(
+                            remotehub_core::trace::TraceLevel::Info, "usb_kbd_exclusive",
+                            "vendor" => vendor,
+                            "product" => product,
+                            "interface" => interface
+                        );
+                    }
+                }
             }
 
             // 4. Apply initial key suppression AFTER Windows suppression sink is attached

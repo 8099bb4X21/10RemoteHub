@@ -6,6 +6,7 @@ pub mod engine;
 pub mod overlays;
 pub mod platform;
 pub mod usb_0416;
+pub mod usb_hid_keyboard;
 pub mod voice_session;
 
 pub use cli_ipc::{

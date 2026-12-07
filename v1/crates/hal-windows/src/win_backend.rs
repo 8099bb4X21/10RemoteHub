@@ -3,8 +3,8 @@
 use crate::win_audio::WinAudioBridge;
 use crate::win_hid_live::enumerate_win_hid_devices;
 use crate::win_keys::{
-    win_mouse_button, win_mouse_double_click, win_move_mouse_delta, win_scroll, win_send_keys,
-    win_send_media, win_tap_keys, win_type_text,
+    win_mouse_button, win_mouse_double_click, win_move_mouse_delta, win_pass_through_trigger,
+    win_scroll, win_send_keys, win_send_media, win_tap_keys, win_type_text,
 };
 use crate::win_uia::{
     win_focus_chat_input, win_list_app_menus, win_list_running_apps, win_pick_path_dialog,
@@ -1259,6 +1259,37 @@ mod native {
         }
     }
 
+    /// Whether one composite interface (`MI_0n`) of `vid:pid` is running on WinUSB.
+    ///
+    /// Used to decide whether the keys of a receiver are read exclusively by the app (no system
+    /// double action) or still flow through Windows' HID stack.
+    pub fn usb_interface_is_winusb(vid: u16, pid: u16, interface: u8) -> bool {
+        const DN_STARTED: u32 = 0x0000_0008;
+        let filter = format!("VID_{vid:04X}&PID_{pid:04X}");
+        let Ok(list) = list_usb_instances_with_flags_checked(
+            &filter,
+            CM_GETIDLIST_FILTER_ENUMERATOR | CM_GETIDLIST_FILTER_PRESENT,
+        ) else {
+            return false;
+        };
+        let needle = format!("&MI_{interface:02X}");
+        list.iter().any(|id| {
+            id.to_ascii_uppercase().contains(&needle)
+                && read_device_service_name(id).is_some_and(|s| s.eq_ignore_ascii_case("WinUSB"))
+                && unsafe {
+                    let wide = to_wide(id);
+                    let mut devinst: u32 = 0;
+                    let (mut status, mut problem) = (0u32, 0u32);
+                    CM_Locate_DevNodeW(&mut devinst, wide.as_ptr(), CM_LOCATE_DEVNODE_NORMAL)
+                        == CR_SUCCESS
+                        && CM_Get_DevNode_Status(&mut status, &mut problem, devinst, 0)
+                            == CR_SUCCESS
+                        && status & DN_STARTED != 0
+                        && problem == 0
+                }
+        })
+    }
+
     /// `0416:0602` receiver as Windows sees it right now: `(plugged in, taken over)`. Taken over
     /// means its voice and key interfaces (`MI_03`, `MI_04`) are running on WinUSB. This is the
     /// receiver's own state, independent of which remote is active in the app.
@@ -1282,6 +1313,22 @@ mod native {
             })
         };
         (!present.is_empty(), on_winusb("&MI_03") && on_winusb("&MI_04"))
+    }
+
+    /// Receiver state for any device: `(present, taken over for exclusive key reading)`.
+    ///
+    /// `0416:0602` keeps its own strict MI_03+MI_04 check; every other receiver counts as taken
+    /// over only when its boot-keyboard interface actually runs on WinUSB.
+    pub fn usb_receiver_state_for(vid: u16, pid: u16) -> (bool, bool) {
+        if (vid, pid) == (0x0416, 0x0602) {
+            return usb_receiver_0416_state();
+        }
+        let filter = format!("VID_{vid:04X}&PID_{pid:04X}");
+        let present = list_present_usb_instances(&filter);
+        let taken = remotehub_runtime::usb_hid_keyboard::find_boot_keyboard_interface(vid, pid)
+            .map(|interface| usb_interface_is_winusb(vid, pid, interface))
+            .unwrap_or(false);
+        (!present.is_empty(), taken)
     }
 
     /// Fallible present USB instance enumeration so ConfigMgr errors are never mistaken for empty device lists.
@@ -2016,7 +2063,7 @@ pub fn has_bt_hci_compatible_id(ids: &[String]) -> bool {
 pub use native::{
     LiveWindowsDriverBackend, is_usb_bt_hci_instance, list_present_usb_instances,
     list_present_usb_instances_checked, run_elevated_helper, usb_device_driver_state,
-    usb_receiver_0416_state,
+    usb_interface_is_winusb, usb_receiver_0416_state, usb_receiver_state_for,
 };
 
 type SuppressionSink = Arc<dyn Fn(&[String]) + Send + Sync>;
@@ -2068,6 +2115,83 @@ impl WinPlatformBackend {
     }
 }
 
+/// Bind/restore one explicit interface through the same elevated helper, for the exclusive
+/// keyboard probe. No confirmation-stage file: the caller restores explicitly, and the helper's
+/// default auto-rollback window is widened so it cannot undo the binding mid-probe.
+#[cfg(target_os = "windows")]
+fn takeover_one_interface(
+    enable: bool,
+    vendor: u16,
+    product: u16,
+    interface: u8,
+) -> Result<String, String> {
+    let exe = std::env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().map(|d| d.join("10RemoteHubDriverService.exe")))
+        .unwrap_or_else(|| std::path::PathBuf::from("10RemoteHubDriverService.exe"));
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis())
+        .unwrap_or(0);
+    let out_file = std::env::temp_dir().join(format!(
+        "remotehub-iface-{}-{stamp}.json",
+        std::process::id(),
+    ));
+    // The elevated helper refuses an interactive takeover without a confirmation file; the probe
+    // keeps the binding itself and restores explicitly, so answer `keep` up front.
+    let confirm_file = std::env::temp_dir().join(format!(
+        "remotehub-iface-{}-{stamp}.confirm",
+        std::process::id(),
+    ));
+    let _ = std::fs::write(&confirm_file, b"keep\n");
+    let args = format!(
+        "{} --vid {vendor:04X} --pid {product:04X} --interface {interface} --confirm-file \"{}\" --confirm-seconds 300 --out \"{}\"",
+        if enable {
+            "--install-takeover"
+        } else {
+            "--uninstall-restore"
+        },
+        confirm_file.display(),
+        out_file.display()
+    );
+    let run_res = native::run_elevated_helper_with_stage(
+        &exe,
+        &args,
+        120_000,
+        if enable { "接管接口" } else { "还原驱动" },
+        None,
+        |_| {},
+    );
+    let _ = std::fs::remove_file(&confirm_file);
+    let parsed = std::fs::read_to_string(&out_file)
+        .ok()
+        .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok());
+    let _ = std::fs::remove_file(&out_file);
+    if let Err(err) = run_res {
+        if let Some(msg) = parsed
+            .as_ref()
+            .and_then(|v| v.get("message").and_then(|m| m.as_str()))
+        {
+            return Err(msg.to_string());
+        }
+        return Err(err);
+    }
+    let Some(v) = parsed else {
+        return Err("驱动管理助手未返回有效结果回执".to_string());
+    };
+    if !v.get("ok").and_then(|b| b.as_bool()).unwrap_or(false) {
+        let msg = v
+            .get("message")
+            .and_then(|m| m.as_str())
+            .unwrap_or("接口驱动切换未完成");
+        return Err(msg.to_string());
+    }
+    Ok(v.get("message")
+        .and_then(|m| m.as_str())
+        .unwrap_or("接口驱动切换完成")
+        .to_string())
+}
+
 impl PlatformBackend for WinPlatformBackend {
     fn platform_name(&self) -> &'static str {
         "win32"
@@ -2083,6 +2207,10 @@ impl PlatformBackend for WinPlatformBackend {
 
     fn send_media(&self, op: &str) -> Result<(), String> {
         win_send_media(op)
+    }
+
+    fn pass_through_trigger(&self, trigger: &str, down: bool) -> Result<(), String> {
+        win_pass_through_trigger(trigger, down)
     }
 
     fn scroll(&self, up: bool) -> Result<(), String> {
@@ -2620,6 +2748,24 @@ impl PlatformBackend for WinPlatformBackend {
         self.trigger_exclusive_takeover_for(enable, None, None, None)
     }
 
+    fn trigger_exclusive_interface_takeover(
+        &self,
+        enable: bool,
+        vendor: u16,
+        product: u16,
+        interface: u8,
+    ) -> Result<String, String> {
+        #[cfg(target_os = "windows")]
+        {
+            takeover_one_interface(enable, vendor, product, interface)
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            let _ = (enable, vendor, product, interface);
+            Err("仅支持 Windows".to_string())
+        }
+    }
+
     fn trigger_exclusive_takeover_for(
         &self,
         enable: bool,
@@ -2636,11 +2782,29 @@ impl PlatformBackend for WinPlatformBackend {
         } else {
             "--uninstall-restore".to_string()
         }];
-        if let Some(inst) = instance_id.map(str::trim).filter(|s| !s.is_empty()) {
-            if inst.contains('"') || inst.bytes().any(|b| b.is_ascii_control()) {
-                return Err("目标设备实例标识格式无效".to_string());
+        // Passive receivers have no dedicated driver; the only way to stop Windows from also
+        // acting on their keys is to bind their boot-keyboard interface to WinUSB and read it
+        // ourselves. `0416:0602` keeps its own MI_03/MI_04 rule.
+        let keyboard_interface = if enable {
+            match (vendor, product) {
+                (Some(v), Some(p)) if (v, p) != (0x0416, 0x0602) => {
+                    remotehub_runtime::usb_hid_keyboard::find_boot_keyboard_interface(v, p)
+                }
+                _ => None,
             }
-            arg_parts.push(format!("--instance \"{inst}\""));
+        } else {
+            None
+        };
+        if let Some(inst) = instance_id.map(str::trim).filter(|s| !s.is_empty()) {
+            if keyboard_interface.is_none() {
+                if inst.contains('"') || inst.bytes().any(|b| b.is_ascii_control()) {
+                    return Err("目标设备实例标识格式无效".to_string());
+                }
+                arg_parts.push(format!("--instance \"{inst}\""));
+            }
+        }
+        if let Some(interface) = keyboard_interface {
+            arg_parts.push(format!("--interface {interface}"));
         }
         if let (Some(v), Some(p)) = (vendor, product) {
             if v != 0 || p != 0 {

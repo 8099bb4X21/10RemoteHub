@@ -412,6 +412,13 @@ pub trait PlatformBackend: Send + Sync {
     fn tap_keys(&self, keys: &[String]) -> Result<(), String>;
     fn send_media(&self, op: &str) -> Result<(), String>;
     fn scroll(&self, up: bool) -> Result<(), String>;
+    /// Re-inject a physical key that has no configured action.
+    ///
+    /// Needed only for exclusive reading (WinUSB): Windows never sees those keys, so unmapped
+    /// buttons would otherwise lose their original system behaviour.
+    fn pass_through_trigger(&self, _trigger: &str, _down: bool) -> Result<(), String> {
+        Ok(())
+    }
     fn mouse_button(&self, button: MouseAction, down: bool) -> Result<(), String>;
     fn mouse_double_click(&self) -> Result<(), String>;
     fn move_mouse_delta(&self, _dx: i32, _dy: i32) -> Result<(), String> {
@@ -639,6 +646,18 @@ pub trait PlatformBackend: Send + Sync {
     ) -> Result<String, String> {
         let _ = (vendor, product, instance_id);
         self.trigger_exclusive_takeover(enable)
+    }
+    /// Bind/restore one explicit interface of a receiver (used for exclusive keyboard reading).
+    ///
+    /// The default refuses: platforms without per-interface driver control cannot offer it.
+    fn trigger_exclusive_interface_takeover(
+        &self,
+        _enable: bool,
+        _vendor: u16,
+        _product: u16,
+        _interface: u8,
+    ) -> Result<String, String> {
+        Err("当前平台不支持按接口切换驱动".to_string())
     }
     fn confirm_exclusive_takeover(&self, _keep: bool) -> Result<(), String> {
         Ok(())

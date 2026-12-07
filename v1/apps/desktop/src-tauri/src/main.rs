@@ -8,6 +8,7 @@ fn main() {
     let mut check_virtual_mic = false;
     let mut list_devices = false;
     let mut probe_hid: Option<String> = None;
+    let mut probe_exclusive: Option<String> = None;
     let mut probe_seconds: u64 = 10;
     let mut mapping_e2e = false;
     let mut start_hidden = false;
@@ -22,6 +23,12 @@ fn main() {
             "--probe-hid" => {
                 if let Some(val) = args.get(i + 1) {
                     probe_hid = Some(val.clone());
+                    i += 1;
+                }
+            }
+            "--probe-exclusive-keys" => {
+                if let Some(val) = args.get(i + 1) {
+                    probe_exclusive = Some(val.clone());
                     i += 1;
                 }
             }
@@ -70,6 +77,12 @@ fn main() {
     }
     if let Some(spec) = probe_hid {
         std::process::exit(remotehub_desktop_lib::run_hid_probe(&spec, probe_seconds));
+    }
+    if let Some(spec) = probe_exclusive {
+        std::process::exit(remotehub_desktop_lib::run_probe_exclusive_keys(
+            &spec,
+            probe_seconds,
+        ));
     }
     if check_virtual_mic {
         std::process::exit(remotehub_desktop_lib::run_check_virtual_mic());

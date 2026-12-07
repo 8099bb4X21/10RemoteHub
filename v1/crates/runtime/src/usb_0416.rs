@@ -486,7 +486,7 @@ fn claim_usb_interface(device: &nusb::Device, iface_num: u8) -> Result<nusb::Int
 
 /// Extract exact HID Report Descriptor length (descriptor type 0x22 inside 0x21 HID descriptor),
 /// matching 0.3.2 `Capture.c:report_length`.
-fn hid_report_descriptor_length(iface: &nusb::Interface) -> Option<u16> {
+pub(crate) fn hid_report_descriptor_length(iface: &nusb::Interface) -> Option<u16> {
     for alt in iface.descriptors() {
         for desc in alt.descriptors() {
             let raw: &[u8] = &desc;
@@ -691,7 +691,7 @@ fn sleep_interruptible(stop: &AtomicBool, total: Duration) {
 
 /// Cancellable single-future `block_on` for synchronous `nusb` transfers so stopping or recovering
 /// immediately drops the pending URB and unblocks idle endpoints (R5-19).
-fn block_on_cancellable_pair<F: std::future::Future>(
+pub(crate) fn block_on_cancellable_pair<F: std::future::Future>(
     fut: F,
     stop_a: &AtomicBool,
     stop_b: &AtomicBool,
