@@ -9,7 +9,10 @@
 
 param(
     [string]$OutDir = "",
-    [string]$VbCableZip = ""
+    [string]$VbCableZip = "",
+    # CI builds validate compilation through the build itself; the full workspace test gate is slow
+    # and needs hardware a hosted runner does not have, so it can be skipped explicitly.
+    [switch]$SkipTests
 )
 
 $ErrorActionPreference = "Stop"
@@ -36,8 +39,12 @@ $env:CARGO_ENCODED_RUSTFLAGS = (@(
 Write-Host "==> Running workspace tests on Windows..."
 Push-Location $V1Dir
 try {
-    cargo test --workspace
-    if ($LASTEXITCODE -ne 0) { throw "cargo test failed" }
+    if ($SkipTests) {
+        Write-Host "==> Skipping workspace tests (-SkipTests)"
+    } else {
+        cargo test --workspace
+        if ($LASTEXITCODE -ne 0) { throw "cargo test failed" }
+    }
 
     Write-Host "==> Building release 10RemoteHubDriverService.exe and 10remotehub-cli.exe..."
     cargo build --release -p remotehub-win-driver-service --bin 10RemoteHubDriverService -p remotehub-cli --bin 10remotehub-cli
