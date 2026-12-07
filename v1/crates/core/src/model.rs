@@ -304,7 +304,7 @@ fn is_valid_trigger_code(code: &str) -> bool {
         let (Some(page), Some(usage), None) = (parts.next(), parts.next(), parts.next()) else {
             return false;
         };
-        return matches!(page, "7" | "9" | "12")
+        return matches!(page, "1" | "7" | "9" | "12")
             && (1..=5).contains(&usage.len())
             && usage.bytes().all(|b| b.is_ascii_digit());
     }
@@ -4111,4 +4111,23 @@ pub fn atomic_write_with_mode(
         sync_dir_best_effort(parent);
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod trigger_code_tests {
+    use super::is_valid_trigger_code;
+
+    #[test]
+    fn system_control_triggers_are_valid() {
+        // 2026-12-07: the power key of a 2.4G receiver arrives as HID System Control
+        // (`hid:1:129` = System Power Down), and must be storable like any other key.
+        assert!(is_valid_trigger_code("hid:1:129"));
+        assert!(is_valid_trigger_code("hid:1:130"));
+        assert!(is_valid_trigger_code("hid:7:40"));
+        assert!(is_valid_trigger_code("hid:9:1"));
+        assert!(is_valid_trigger_code("hid:12:233"));
+        assert!(!is_valid_trigger_code("hid:1:"));
+        assert!(!is_valid_trigger_code("hid:1:abc"));
+        assert!(!is_valid_trigger_code("hid:2:3"));
+    }
 }

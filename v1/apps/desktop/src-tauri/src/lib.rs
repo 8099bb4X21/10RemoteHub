@@ -117,6 +117,9 @@ struct LiveRuntime {
     /// Exclusive keyboard reader for a receiver whose boot-keyboard interface is on WinUSB.
     #[cfg(target_os = "windows")]
     usb_kbd: Mutex<Option<remotehub_runtime::usb_hid_keyboard::ExclusiveKeyboardCollector>>,
+    /// Read-only System Control reader (power/sleep keys); Windows does not deliver them via Raw Input.
+    #[cfg(target_os = "windows")]
+    sys_ctl: Mutex<Option<remotehub_hal_windows::hid_system::SystemControlReader>>,
     voice_dispatch_gate: Arc<Mutex<u64>>,
     stop_flag: Arc<AtomicBool>,
     quitting: Arc<AtomicBool>,
@@ -3478,22 +3481,25 @@ pub fn run_mapping_e2e(config_dir: Option<PathBuf>) -> Result<(), String> {
     Ok(())
 }
 
+#[cfg(target_os = "windows")]
+fn active_usb_pair(rt: &LiveRuntime) -> Option<(u16, u16)> {
+    use remotehub_core::model::ConnectionTransport;
+    let library = rt.engine.lock_ok().library.clone();
+    let remote = library.active_remote()?;
+    let connection = remote
+        .connections
+        .iter()
+        .find(|c| c.transport == ConnectionTransport::Usb)?;
+    Some((connection.vendor, connection.product))
+}
+
 /// USB receiver whose boot-keyboard interface could be read exclusively (taken over), if any.
 ///
 /// Only the active remote's USB connection is considered: an idle saved remote must not spawn a
 /// second reader.
 #[cfg(target_os = "windows")]
 fn exclusive_keyboard_target(rt: &LiveRuntime) -> Option<(u16, u16, u8)> {
-    use remotehub_core::model::ConnectionTransport;
-    let (vendor, product) = {
-        let library = rt.engine.lock_ok().library.clone();
-        let remote = library.active_remote()?;
-        let connection = remote
-            .connections
-            .iter()
-            .find(|c| c.transport == ConnectionTransport::Usb)?;
-        (connection.vendor, connection.product)
-    };
+    let (vendor, product) = active_usb_pair(rt)?;
     let interface =
         remotehub_runtime::usb_hid_keyboard::find_boot_keyboard_interface(vendor, product)?;
     Some((vendor, product, interface))
@@ -3558,6 +3564,8 @@ fn run_desktop(config_dir_override: Option<PathBuf>, start_hidden: bool, _mappin
         win_hid: Mutex::new(None),
         #[cfg(target_os = "windows")]
         usb_kbd: Mutex::new(None),
+        #[cfg(target_os = "windows")]
+        sys_ctl: Mutex::new(None),
         voice_dispatch_gate: Arc::new(Mutex::new(0)),
         stop_flag: Arc::clone(&stop_flag),
         quitting: Arc::clone(&quitting),
@@ -4092,6 +4100,17 @@ fn run_desktop(config_dir_override: Option<PathBuf>, start_hidden: bool, _mappin
                             "interface" => interface
                         );
                     }
+                }
+
+                // System Control (power/sleep) is not delivered through Raw Input; read it from
+                // its own HID collection so the key can be learned and mapped.
+                if let Some((vendor, product)) = active_usb_pair(&rt) {
+                    let reader = remotehub_hal_windows::hid_system::SystemControlReader::spawn(
+                        vendor,
+                        product,
+                        Arc::clone(&on_hid_event),
+                    );
+                    *rt.sys_ctl.lock_ok() = Some(reader);
                 }
             }
 

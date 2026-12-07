@@ -218,6 +218,42 @@ mod native {
 
     const LLKHF_UP_BIT: u32 = 0x80;
 
+    /// Standard 2- or 3-byte Consumer Control report: `[report_id?, usage_lo, usage_hi]`.
+    fn consumer_usage(report: &[u8]) -> Option<u16> {
+        match report.len() {
+            2 => Some(u16::from_le_bytes([report[0], report[1]])),
+            3 => Some(u16::from_le_bytes([report[1], report[2]])),
+            _ => None,
+        }
+    }
+
+    /// System Control report: 1-byte usage, or `[usage, 0]` / `[report_id, usage]` with a usage in
+    /// `0x80..=0x8F` (System Power Down, Sleep, Wake, Menu...). The remote's power key lives here.
+    fn system_control_usage(report: &[u8]) -> Option<u16> {
+        match report.len() {
+            1 => Some(u16::from(report[0])),
+            2 => {
+                if report[1] == 0 && (0x80..=0x8F).contains(&report[0]) {
+                    Some(u16::from(report[0]))
+                } else if (0x80..=0x8F).contains(&report[1]) {
+                    Some(u16::from(report[1]))
+                } else {
+                    None
+                }
+            }
+            _ => None,
+        }
+    }
+
+    /// `(usage_page, usage)` for one HID input report; System Control wins over Consumer because
+    /// both are registered and the report shape is the only distinction Raw Input gives us.
+    fn decode_hid_usage(report: &[u8]) -> Option<(u8, u16)> {
+        if let Some(usage) = system_control_usage(report) {
+            return Some((1, usage));
+        }
+        consumer_usage(report).map(|usage| (12, usage))
+    }
+
     /// How long a watched hook event may wait for a Raw Input record to already be queued.
     ///
     /// The raw-input thread is normally blocked *inside* this hook, so the record for the current
@@ -998,7 +1034,15 @@ mod native {
                         if width > 0 && count > 0 && data_start + width * count <= buf.len() {
                             for i in 0..count {
                                 let rep = &buf[data_start + i * width..data_start + (i + 1) * width];
-                                self.handle_consumer_report(hdev as isize, dev_info.as_ref(), rep);
+                                if let Some((page, usage)) = decode_hid_usage(rep) {
+                                    self.handle_hid_report(
+                                        hdev as isize,
+                                        dev_info.as_ref(),
+                                        rep,
+                                        page,
+                                        usage,
+                                    );
+                                }
                             }
                         }
                     }
@@ -1006,21 +1050,15 @@ mod native {
             }
         }
 
-        fn handle_consumer_report(
+        fn handle_hid_report(
             &mut self,
             hdev_key: isize,
             dev_info: Option<&WinRawDeviceInfo>,
             report: &[u8],
+            page: u8,
+            usage: u16,
         ) {
-            // Standard 2- or 3-byte HID Consumer Control report: [report_id?, usage_lo, usage_hi]
-            let usage_opt = match report.len() {
-                2 => Some(u16::from_le_bytes([report[0], report[1]])),
-                3 => Some(u16::from_le_bytes([report[1], report[2]])),
-                _ => None,
-            };
-            let Some(usage) = usage_opt else {
-                return;
-            };
+            let prefix = format!("hid:{page}:");
             let now_ms = self.now_ms();
             let (vid, pid, hid_transport) = match dev_info {
                 Some(info) if info.transport == "蓝牙" => (info.vid, info.pid, "os_hid_ble"),
@@ -1037,7 +1075,7 @@ mod native {
                     .get(&hdev_key)
                     .map(|held| {
                         held.iter()
-                            .filter(|t| t.starts_with("hid:12:"))
+                            .filter(|t| t.starts_with(&prefix))
                             .cloned()
                             .collect()
                     })
@@ -1081,7 +1119,7 @@ mod native {
                     });
                 }
             } else {
-                let trigger = format!("hid:12:{usage}");
+                let trigger = format!("hid:{page}:{usage}");
                 let held = self.held_keys.entry(hdev_key).or_default();
                 if held.insert(trigger.clone()) {
                     if let Ok(mut sup) = self.suppression.lock() {
@@ -1103,7 +1141,7 @@ mod native {
                             product: pid,
                             interface: None,
                             report_id: (report.len() == 3).then_some(report[0]),
-                            usage_page: Some(12),
+                            usage_page: Some(u32::from(page)),
                             usage: Some(u32::from(usage)),
                             press_hex: hex,
                             release_hex: String::new(),
@@ -1362,6 +1400,14 @@ mod native {
                     dwFlags: flags,
                     hwndTarget: hwnd,
                 },
+                // System Control (power/sleep/wake): the remote's power key lives here, and without
+                // this registration Windows handles it silently and the app never sees it.
+                RAWINPUTDEVICE {
+                    usUsagePage: 0x01,
+                    usUsage: 0x80,
+                    dwFlags: flags,
+                    hwndTarget: hwnd,
+                },
             ];
             let _ = RegisterRawInputDevices(
                 rid.as_ptr(),
@@ -1432,6 +1478,12 @@ mod native {
                     dwFlags: RIDEV_REMOVE,
                     hwndTarget: ptr::null_mut(),
                 },
+                RAWINPUTDEVICE {
+                    usUsagePage: 0x01,
+                    usUsage: 0x80,
+                    dwFlags: RIDEV_REMOVE,
+                    hwndTarget: ptr::null_mut(),
+                },
             ];
             let _ = RegisterRawInputDevices(
                 unreg.as_ptr(),
@@ -1468,6 +1520,18 @@ mod native {
                 canonical_win_keyboard_trigger(0x5D, 0x5D, hook_flags_to_raw(0x81)).as_deref(),
                 Some("hid:7:101")
             );
+        }
+
+        #[test]
+        fn system_control_and_consumer_reports_are_told_apart() {
+            // Power key as a bare System Control usage, and with a report id.
+            assert_eq!(decode_hid_usage(&[0x81]), Some((1, 0x81)));
+            assert_eq!(decode_hid_usage(&[0x81, 0x00]), Some((1, 0x81)));
+            assert_eq!(decode_hid_usage(&[0x01, 0x81]), Some((1, 0x81)));
+            // Consumer volume keys stay Consumer Control.
+            assert_eq!(decode_hid_usage(&[0x01, 0xE9, 0x00]), Some((12, 0xE9)));
+            assert_eq!(decode_hid_usage(&[0xE9, 0x00]), Some((12, 0xE9)));
+            assert_eq!(decode_hid_usage(&[]), None);
         }
     }
 }

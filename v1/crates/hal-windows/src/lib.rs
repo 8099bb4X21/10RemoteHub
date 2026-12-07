@@ -3,6 +3,7 @@
 
 pub mod ble_voice;
 pub mod hid_probe;
+pub mod hid_system;
 pub mod keytap;
 pub mod raw_input;
 pub mod vmic_state;
