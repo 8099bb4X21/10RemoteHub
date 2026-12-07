@@ -3506,6 +3506,7 @@ fn exclusive_keyboard_target(rt: &LiveRuntime) -> Option<(u16, u16, u8)> {
 }
 
 fn run_desktop(config_dir_override: Option<PathBuf>, start_hidden: bool, _mapping_e2e: bool) {
+    let has_config_dir_override = config_dir_override.is_some();
     let config_dir = config_dir_override.unwrap_or_else(default_config_dir);
     install_panic_log(&config_dir);
     // Opt-in pipeline trace (off by default): env `REMOTEHUB_TRACE`, `<logs>/trace.level`, the tray
@@ -3577,10 +3578,16 @@ fn run_desktop(config_dir_override: Option<PathBuf>, start_hidden: bool, _mappin
         epoch,
     };
 
-    let context = tauri::generate_context!();
+    let mut context = tauri::generate_context!();
+    if start_hidden {
+        for window in &mut context.config_mut().app.windows {
+            if window.label == "main" {
+                window.visible = false;
+            }
+        }
+    }
     #[cfg(feature = "mapping-e2e")]
-    let context = {
-        let mut context = context;
+    {
         if _mapping_e2e {
             for window in &mut context.config_mut().app.windows {
                 if window.label == "hud" {
@@ -3590,8 +3597,7 @@ fn run_desktop(config_dir_override: Option<PathBuf>, start_hidden: bool, _mappin
                 }
             }
         }
-        context
-    };
+    }
     let app = tauri::Builder::default()
         .manage(runtime)
         .on_window_event(|window, event| {
@@ -3609,7 +3615,7 @@ fn run_desktop(config_dir_override: Option<PathBuf>, start_hidden: bool, _mappin
         })
         .setup(move |app| {
             let handle = app.handle().clone();
-            let rt = app.state::<LiveRuntime>();
+            let rt = handle.state::<LiveRuntime>();
 
             // -1. Acquire primary-instance ownership AND publish local control channel BEFORE
             // starting collectors/HID/tray (R5-16, R6-15, V0.3.2 app.py:37).
@@ -3617,11 +3623,16 @@ fn run_desktop(config_dir_override: Option<PathBuf>, start_hidden: bool, _mappin
             let ipc_server = match CliIpcServer::bind(&cfg_dir) {
                 Ok(srv) => srv,
                 Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
-                    let _ = remotehub_runtime::send_live_request(
-                        &cfg_dir,
-                        "show",
-                        json!({}),
-                    );
+                    if start_hidden {
+                        #[cfg(target_os = "macos")]
+                        app.set_activation_policy(tauri::ActivationPolicy::Accessory);
+                    } else {
+                        let _ = remotehub_runtime::send_live_request(
+                            &cfg_dir,
+                            "show",
+                            json!({}),
+                        );
+                    }
                     rt.quitting.store(true, Ordering::SeqCst);
                     handle.exit(0);
                     return Ok(());
@@ -3634,6 +3645,11 @@ fn run_desktop(config_dir_override: Option<PathBuf>, start_hidden: bool, _mappin
                     );
                     eprintln!("[10RemoteHub] {msg}");
                     rt.engine.lock_ok().load_error = Some(msg.clone());
+                    if start_hidden {
+                        #[cfg(target_os = "macos")]
+                        app.set_activation_policy(tauri::ActivationPolicy::Regular);
+                        show_main_window(&handle);
+                    }
                     emit_notifications(
                         &handle,
                         vec![UiNotification::Toast {
@@ -3647,11 +3663,13 @@ fn run_desktop(config_dir_override: Option<PathBuf>, start_hidden: bool, _mappin
 
             // 0. Configure system tray / menu bar resident icon + floating HUD click-through
             if start_hidden {
+                // Set Accessory directly on `&mut App` before `app.run()` starts so macOS does not
+                // apply `Regular` activation policy (Dock icon flash) during `applicationDidFinishLaunching`.
+                #[cfg(target_os = "macos")]
+                app.set_activation_policy(tauri::ActivationPolicy::Accessory);
                 if let Some(main_win) = app.get_webview_window("main") {
                     let _ = main_win.hide();
                 }
-                #[cfg(target_os = "macos")]
-                set_dock_visible(&handle, false);
             }
             if let Some(hud) = app.get_webview_window("hud") {
                 let _ = hud.set_ignore_cursor_events(true);
@@ -3667,6 +3685,14 @@ fn run_desktop(config_dir_override: Option<PathBuf>, start_hidden: bool, _mappin
                 mapping_e2e::start_tick(&handle);
                 start_cli_ipc(&handle, cfg_dir, ipc_server);
                 return Ok(());
+            }
+
+            // Upgrade legacy autostart entries (created before `--start-hidden` was passed) in
+            // place so existing users also boot silently into the tray / menu bar.
+            if !has_config_dir_override {
+                if let Err(e) = rt.platform.migrate_autostart_if_needed() {
+                    eprintln!("[10RemoteHub] migrate autostart: {e}");
+                }
             }
 
             match build_tray_menu(&handle) {
