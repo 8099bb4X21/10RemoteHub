@@ -616,6 +616,12 @@ pub trait PlatformBackend: Send + Sync {
     // -- System integration --------------------------------------------------
     fn autostart_enabled(&self) -> bool;
     fn set_autostart(&self, enabled: bool) -> Result<(), String>;
+    /// Upgrade a legacy autostart entry (created without `--start-hidden`) in place.
+    /// Returns `Ok(true)` if an existing entry was updated, or `Ok(false)` if autostart
+    /// is disabled or already configured for silent startup.
+    fn migrate_autostart_if_needed(&self) -> Result<bool, String> {
+        Ok(false)
+    }
     fn permissions_status(&self) -> PermissionsSnapshot;
     fn open_permission_settings(&self, kind: &str) -> Result<(), String>;
     fn list_detected_devices(&self) -> Vec<DetectedDevice>;

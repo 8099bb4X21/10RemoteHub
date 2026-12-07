@@ -24,8 +24,131 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
 const LAUNCH_AGENT_LABEL: &str = "org.remotehub.desktop";
+const START_HIDDEN_ARG: &str = "--start-hidden";
 /// `identifier` in `tauri.conf.json`.
 const APP_BUNDLE_ID: &str = "org.remotehub.desktop";
+
+fn xml_escape(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars() {
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&apos;"),
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
+fn xml_unescape(s: &str) -> String {
+    s.replace("&quot;", "\"")
+        .replace("&apos;", "'")
+        .replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&amp;", "&")
+}
+
+fn build_launch_agent_plist_args(args: &[String]) -> String {
+    let items: String = args
+        .iter()
+        .map(|arg| format!("    <string>{}</string>\n", xml_escape(arg)))
+        .collect();
+    format!(
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n\
+<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n\
+<plist version=\"1.0\">\n\
+<dict>\n\
+  <key>Label</key><string>{LAUNCH_AGENT_LABEL}</string>\n\
+  <key>ProgramArguments</key>\n\
+  <array>\n\
+{items}  </array>\n\
+  <key>RunAtLoad</key><true/>\n\
+</dict>\n\
+</plist>\n"
+    )
+}
+
+fn build_launch_agent_plist(exe: &str) -> String {
+    build_launch_agent_plist_args(&[exe.to_string(), START_HIDDEN_ARG.to_string()])
+}
+
+#[cfg(test)]
+fn extract_plist_program_arguments(plist: &str) -> Option<Vec<String>> {
+    let key_idx = plist.find("<key>ProgramArguments</key>")?;
+    let after_key = &plist[key_idx..];
+    let array_start = after_key.find("<array>")? + "<array>".len();
+    let array_body = &after_key[array_start..];
+    let array_end = array_body.find("</array>")?;
+    let mut rest = &array_body[..array_end];
+    let mut args = Vec::new();
+    while let Some(open) = rest.find("<string>") {
+        let after_open = &rest[open + "<string>".len()..];
+        let close = after_open.find("</string>")?;
+        args.push(xml_unescape(&after_open[..close]));
+        rest = &after_open[close + "</string>".len()..];
+    }
+    Some(args)
+}
+
+fn migrate_launch_agent_plist(existing: &str) -> Option<String> {
+    let key_idx = existing.find("<key>ProgramArguments</key>")?;
+    let after_key = &existing[key_idx..];
+    let rel_array_start = after_key.find("<array>")? + "<array>".len();
+    let array_body_start = key_idx + rel_array_start;
+    let rel_array_end = existing[array_body_start..].find("</array>")?;
+    let array_end = array_body_start + rel_array_end;
+    let array_body = &existing[array_body_start..array_end];
+
+    let mut rest = array_body;
+    let mut args = Vec::new();
+    while let Some(open) = rest.find("<string>") {
+        let after_open = &rest[open + "<string>".len()..];
+        let close = after_open.find("</string>")?;
+        args.push(xml_unescape(&after_open[..close]));
+        rest = &after_open[close + "</string>".len()..];
+    }
+    if args.is_empty() || args.iter().any(|arg| arg == START_HIDDEN_ARG) {
+        return None;
+    }
+
+    let insertion = if array_body.contains('\n') {
+        let indent = array_body
+            .lines()
+            .rev()
+            .find_map(|line| {
+                let trimmed = line.trim_start();
+                trimmed
+                    .starts_with("<string>")
+                    .then(|| &line[..line.len() - trimmed.len()])
+            })
+            .unwrap_or("    ");
+        let needs_leading_newline = !array_body.trim_end_matches([' ', '\t']).ends_with('\n');
+        let prefix = if needs_leading_newline { "\n" } else { "" };
+        // Splice before any trailing spaces/tabs that indent `</array>`.
+        let trailing_ws = array_body.len() - array_body.trim_end_matches([' ', '\t']).len();
+        let insert_at = array_end - trailing_ws;
+        let mut updated = String::with_capacity(existing.len() + indent.len() + 32);
+        updated.push_str(&existing[..insert_at]);
+        updated.push_str(prefix);
+        updated.push_str(indent);
+        updated.push_str("<string>");
+        updated.push_str(START_HIDDEN_ARG);
+        updated.push_str("</string>\n");
+        updated.push_str(&existing[insert_at..]);
+        return Some(updated);
+    } else {
+        format!("<string>{START_HIDDEN_ARG}</string>")
+    };
+
+    let mut updated = String::with_capacity(existing.len() + insertion.len());
+    updated.push_str(&existing[..array_end]);
+    updated.push_str(&insertion);
+    updated.push_str(&existing[array_end..]);
+    Some(updated)
+}
 
 pub struct MacPlatformBackend {
     audio: MacAudioBridge,
@@ -610,19 +733,26 @@ end try"#
         let exe = std::env::current_exe()
             .map(|p| p.to_string_lossy().into_owned())
             .unwrap_or_else(|_| "/Applications/10RemoteHub.app/Contents/MacOS/10RemoteHub".into());
-        let plist = format!(
-            r#"<?xml version="1.0" encoding="UTF-8"?>
-<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-<plist version="1.0">
-<dict>
-  <key>Label</key><string>{LAUNCH_AGENT_LABEL}</string>
-  <key>ProgramArguments</key><array><string>{exe}</string></array>
-  <key>RunAtLoad</key><true/>
-</dict>
-</plist>
-"#
-        );
+        let plist = build_launch_agent_plist(&exe);
         fs::write(&path, plist).map_err(|e| e.to_string())
+    }
+
+    fn migrate_autostart_if_needed(&self) -> Result<bool, String> {
+        let Some(path) = Self::launch_agent_path() else {
+            return Ok(false);
+        };
+        if !path.exists() {
+            return Ok(false);
+        }
+        let existing = match fs::read_to_string(&path) {
+            Ok(content) => content,
+            Err(_) => return Ok(false),
+        };
+        let Some(updated) = migrate_launch_agent_plist(&existing) else {
+            return Ok(false);
+        };
+        fs::write(&path, updated).map_err(|e| e.to_string())?;
+        Ok(true)
     }
 
     fn permissions_status(&self) -> PermissionsSnapshot {
@@ -740,7 +870,10 @@ end try"#
 
 #[cfg(test)]
 mod tests {
-    use super::osascript_error_message;
+    use super::{
+        build_launch_agent_plist, extract_plist_program_arguments, migrate_launch_agent_plist,
+        osascript_error_message, START_HIDDEN_ARG,
+    };
 
     #[test]
     fn osascript_errors_read_as_their_message() {
@@ -753,5 +886,74 @@ mod tests {
         )
         .contains("辅助功能"));
         assert!(osascript_error_message("").contains("辅助功能"));
+    }
+
+    #[test]
+    fn launch_agent_plist_passes_start_hidden_and_escapes_xml() {
+        let exe = "/Applications/10RemoteHub & Dev.app/Contents/MacOS/10RemoteHub";
+        let plist = build_launch_agent_plist(exe);
+        assert!(plist.contains("<string>/Applications/10RemoteHub &amp; Dev.app/Contents/MacOS/10RemoteHub</string>"));
+        assert!(plist.contains("<string>--start-hidden</string>"));
+        assert_eq!(
+            extract_plist_program_arguments(&plist),
+            Some(vec![exe.to_string(), START_HIDDEN_ARG.to_string()])
+        );
+    }
+
+    #[test]
+    fn migrate_launch_agent_plist_upgrades_legacy_entry_preserving_other_keys() {
+        let legacy = r#"<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key><string>org.remotehub.desktop</string>
+  <key>Program</key><string>/Applications/10RemoteHub.app/Contents/MacOS/10RemoteHub</string>
+  <key>ProgramArguments</key><array><string>/Applications/10RemoteHub.app/Contents/MacOS/10RemoteHub</string></array>
+  <key>EnvironmentVariables</key><dict><key>FOO</key><string>bar</string></dict>
+  <key>RunAtLoad</key><true/>
+</dict>
+</plist>
+"#;
+        let migrated =
+            migrate_launch_agent_plist(legacy).expect("legacy plist should be migrated");
+        assert_eq!(
+            extract_plist_program_arguments(&migrated),
+            Some(vec![
+                "/Applications/10RemoteHub.app/Contents/MacOS/10RemoteHub".to_string(),
+                START_HIDDEN_ARG.to_string(),
+            ])
+        );
+        assert!(migrated.contains("<key>Program</key><string>/Applications/10RemoteHub.app/Contents/MacOS/10RemoteHub</string>"));
+        assert!(migrated.contains("<key>EnvironmentVariables</key><dict><key>FOO</key><string>bar</string></dict>"));
+        // Running migration again is a no-op.
+        assert_eq!(migrate_launch_agent_plist(&migrated), None);
+    }
+
+    #[test]
+    fn migrate_launch_agent_plist_handles_multiline_array_and_ignores_unrelated() {
+        let multiline = r#"<?xml version="1.0" encoding="UTF-8"?>
+<plist version="1.0">
+<dict>
+  <key>Label</key><string>org.remotehub.desktop</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>/Applications/10RemoteHub.app/Contents/MacOS/10RemoteHub</string>
+  </array>
+  <key>RunAtLoad</key><true/>
+</dict>
+</plist>
+"#;
+        let migrated =
+            migrate_launch_agent_plist(multiline).expect("multiline plist should be migrated");
+        assert_eq!(
+            extract_plist_program_arguments(&migrated),
+            Some(vec![
+                "/Applications/10RemoteHub.app/Contents/MacOS/10RemoteHub".to_string(),
+                START_HIDDEN_ARG.to_string(),
+            ])
+        );
+        assert!(migrated.contains("    <string>--start-hidden</string>\n  </array>"));
+        assert_eq!(migrate_launch_agent_plist(&migrated), None);
+        assert_eq!(migrate_launch_agent_plist("bplist00binary"), None);
     }
 }

@@ -187,6 +187,64 @@ fn is_uninstaller_shortcut_name(name: &str) -> bool {
         || low == "license"
 }
 
+#[cfg(any(target_os = "windows", test))]
+const START_HIDDEN_ARG: &str = "--start-hidden";
+/// Windows `Run` / `RunOnce` registry values have a documented 260-character limit.
+#[cfg(any(target_os = "windows", test))]
+const MAX_WIN_RUN_CMD_LEN: usize = 260;
+
+#[cfg(any(target_os = "windows", test))]
+fn format_win_autostart_command(exe: &str) -> Result<String, String> {
+    let cmd = format!("\"{exe}\" {START_HIDDEN_ARG}");
+    if cmd.encode_utf16().count() > MAX_WIN_RUN_CMD_LEN {
+        return Err(format!(
+            "安装路径过长，开机自启命令超过 Windows {MAX_WIN_RUN_CMD_LEN} 字符限制"
+        ));
+    }
+    Ok(cmd)
+}
+
+#[cfg(any(target_os = "windows", test))]
+fn split_win_command_tokens(cmd: &str) -> Vec<String> {
+    let mut tokens = Vec::new();
+    let mut cur = String::new();
+    let mut in_quotes = false;
+    for ch in cmd.chars() {
+        match ch {
+            '"' => in_quotes = !in_quotes,
+            c if c.is_whitespace() && !in_quotes => {
+                if !cur.is_empty() {
+                    tokens.push(std::mem::take(&mut cur));
+                }
+            }
+            c => cur.push(c),
+        }
+    }
+    if !cur.is_empty() {
+        tokens.push(cur);
+    }
+    tokens
+}
+
+#[cfg(any(target_os = "windows", test))]
+fn migrate_win_autostart_command(existing: &str) -> Option<String> {
+    let trimmed = existing.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if split_win_command_tokens(trimmed)
+        .iter()
+        .any(|tok| tok == START_HIDDEN_ARG)
+    {
+        return None;
+    }
+    let migrated = format!("{trimmed} {START_HIDDEN_ARG}");
+    if migrated.encode_utf16().count() > MAX_WIN_RUN_CMD_LEN {
+        return None;
+    }
+    Some(migrated)
+}
+
 /// Hidden top-level helper/IME/IPC window classes that must never be shown when restoring a
 /// tray-minimized application.
 #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
@@ -1153,16 +1211,23 @@ mod native {
             }
             let res = if enabled {
                 let exe = std::env::current_exe()
-                    .map(|p| format!("\"{}\"", p.to_string_lossy()))
-                    .unwrap_or_else(|_| "\"10RemoteHub.exe\"".to_string());
-                let w_exe = to_wide(&exe);
+                    .map(|p| p.to_string_lossy().into_owned())
+                    .unwrap_or_else(|_| "10RemoteHub.exe".to_string());
+                let cmd = match super::format_win_autostart_command(&exe) {
+                    Ok(c) => c,
+                    Err(err) => {
+                        RegCloseKey(hkey);
+                        return Err(err);
+                    }
+                };
+                let w_cmd = to_wide(&cmd);
                 RegSetValueExW(
                     hkey,
                     val.as_ptr(),
                     0,
                     REG_SZ,
-                    w_exe.as_ptr().cast(),
-                    (w_exe.len() * 2) as u32,
+                    w_cmd.as_ptr().cast(),
+                    (w_cmd.len() * 2) as u32,
                 )
             } else {
                 let del = RegDeleteValueW(hkey, val.as_ptr());
@@ -1174,6 +1239,71 @@ mod native {
             }
             Ok(())
         }
+    }
+
+    pub fn migrate_autostart_if_needed() -> Result<bool, String> {
+        let subkey = to_wide(RUN_SUBKEY);
+        let val = to_wide(RUN_VALUE);
+        let existing = unsafe {
+            let mut hkey: HKEY = ptr::null_mut();
+            if RegOpenKeyExW(HKEY_CURRENT_USER, subkey.as_ptr(), 0, KEY_READ, &mut hkey) != 0 {
+                return Ok(false);
+            }
+            let mut typ = 0u32;
+            let mut sz = 0u32;
+            let query_rc = RegQueryValueExW(
+                hkey,
+                val.as_ptr(),
+                ptr::null(),
+                &mut typ,
+                ptr::null_mut(),
+                &mut sz,
+            );
+            if query_rc != 0 || typ != REG_SZ || sz == 0 || sz > 65_536 {
+                RegCloseKey(hkey);
+                return Ok(false);
+            }
+            let mut buf = vec![0u16; (sz as usize).div_ceil(2)];
+            let read_rc = RegQueryValueExW(
+                hkey,
+                val.as_ptr(),
+                ptr::null(),
+                &mut typ,
+                buf.as_mut_ptr().cast(),
+                &mut sz,
+            );
+            RegCloseKey(hkey);
+            if read_rc != 0 || typ != REG_SZ {
+                return Ok(false);
+            }
+            let u16_len = (sz as usize / 2).min(buf.len());
+            from_wide_nul(&buf[..u16_len])
+        };
+
+        let Some(updated) = super::migrate_win_autostart_command(&existing) else {
+            return Ok(false);
+        };
+        unsafe {
+            let mut hkey: HKEY = ptr::null_mut();
+            let rc = RegCreateKeyW(HKEY_CURRENT_USER, subkey.as_ptr(), &mut hkey);
+            if rc != 0 {
+                return Err(format!("无法更新开机自启注册表项 (err={rc})"));
+            }
+            let w_cmd = to_wide(&updated);
+            let res = RegSetValueExW(
+                hkey,
+                val.as_ptr(),
+                0,
+                REG_SZ,
+                w_cmd.as_ptr().cast(),
+                (w_cmd.len() * 2) as u32,
+            );
+            RegCloseKey(hkey);
+            if res != 0 {
+                return Err(format!("迁移开机自启失败 (err={res})"));
+            }
+        }
+        Ok(true)
     }
 
     const CR_BUFFER_SMALL: u32 = 0x0000_001A;
@@ -2495,6 +2625,13 @@ impl PlatformBackend for WinPlatformBackend {
         }
     }
 
+    fn migrate_autostart_if_needed(&self) -> Result<bool, String> {
+        #[cfg(target_os = "windows")]
+        return native::migrate_autostart_if_needed();
+        #[cfg(not(target_os = "windows"))]
+        Ok(false)
+    }
+
     fn permissions_status(&self) -> PermissionsSnapshot {
         let helper_path = std::env::current_exe()
             .ok()
@@ -2822,5 +2959,35 @@ mod window_op_tests {
         assert!(!is_uninstaller_shortcut_name("微信"));
         assert!(!is_uninstaller_shortcut_name("WorkBuddy"));
         assert!(!is_uninstaller_shortcut_name("Visual Studio Code"));
+    }
+
+    #[test]
+    fn win_autostart_command_includes_start_hidden_and_migrates_legacy() {
+        let cmd = format_win_autostart_command(r"C:\Program Files\10RemoteHub\10RemoteHub.exe")
+            .expect("normal install path should fit Windows Run limit");
+        assert_eq!(
+            cmd,
+            r#""C:\Program Files\10RemoteHub\10RemoteHub.exe" --start-hidden"#
+        );
+
+        let legacy = r#""C:\Program Files\10RemoteHub\10RemoteHub.exe""#;
+        let migrated = migrate_win_autostart_command(legacy)
+            .expect("legacy Run value should be migrated");
+        assert_eq!(migrated, cmd);
+        // Already-migrated command is a no-op.
+        assert_eq!(migrate_win_autostart_command(&migrated), None);
+        // Prefix collision must not fool token matching.
+        assert_eq!(
+            migrate_win_autostart_command(r#""C:\App\10RemoteHub.exe" --start-hidden-extra"#),
+            Some(r#""C:\App\10RemoteHub.exe" --start-hidden-extra --start-hidden"#.to_string())
+        );
+        assert_eq!(migrate_win_autostart_command("   "), None);
+
+        // Overlong paths must not exceed Windows' 260-character Run command limit.
+        let deep_exe = format!(r"C:\{}\10RemoteHub.exe", "a".repeat(235));
+        assert!(format_win_autostart_command(&deep_exe).is_err());
+        let deep_legacy = format!("\"{deep_exe}\"");
+        assert!(deep_legacy.encode_utf16().count() <= MAX_WIN_RUN_CMD_LEN);
+        assert_eq!(migrate_win_autostart_command(&deep_legacy), None);
     }
 }
