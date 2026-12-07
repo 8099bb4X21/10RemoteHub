@@ -17,7 +17,7 @@ pub mod win_uia;
 pub mod winusb_ops;
 
 pub use raw_input::{
-    SuppressionFilter, WatchKey, canonical_win_keyboard_trigger, canonical_win_trigger,
+    HookVerdict, SuppressionFilter, WatchKey, canonical_win_keyboard_trigger, canonical_win_trigger,
     parse_raw_device_vid_pid, windows_scan_for_trigger, windows_scan_to_hid7,
     windows_vk_for_consumer_trigger,
 };
@@ -246,6 +246,42 @@ mod tests {
         assert_eq!(win_uia::strip_win32_menu_label("&Save...\tCtrl+S"), "Save…");
         assert_eq!(win_uia::uia_control_type_to_role(50000), "AXButton");
         assert_eq!(win_uia::uia_control_type_to_role(50030), "AXTextArea");
+    }
+
+    /// The 2026-12-07 field trace: the hook swallowed a key-up from the "still held" fallback
+    /// before Raw Input could record it, so the release was lost and the key stayed dead until
+    /// the app restarted. The strict pass must refuse the fallback, and forgetting the key must
+    /// make the next event decidable again.
+    #[test]
+    fn held_fallback_waits_for_raw_input_and_can_be_forgotten() {
+        let mut sup = SuppressionFilter::default();
+        sup.set_triggers(&["hid:7:101".into()]);
+        // Menu/Application key: scan 0x5D, extended.
+        let (wk_down, down) = sup.classify_hook_key(0x5D, 0x5D, 0x01).unwrap();
+        assert!(down);
+        sup.record_raw_keyboard(100, 0x5D, true, true, true);
+        assert_eq!(
+            sup.decide_from_recorded_ex(105, wk_down, down, false),
+            Some(HookVerdict::RemoteRecord)
+        );
+
+        // The release arrives after the 55 ms correlation window: no fresh record.
+        let (wk_up, up) = sup.classify_hook_key(0x5D, 0x5D, 0x01 | 0x80).unwrap();
+        assert!(!up);
+        assert_eq!(sup.decide_from_recorded_ex(400, wk_up, up, false), None);
+        assert_eq!(
+            sup.decide_from_recorded_ex(400, wk_up, up, true),
+            Some(HookVerdict::HeldFallback)
+        );
+
+        // Repairing the swallowed release drops the held entry; the same event is no longer a
+        // reason to swallow, so the next physical press can reach Raw Input and the engine.
+        sup.forget_key(wk_up);
+        assert_eq!(sup.decide_from_recorded_ex(500, wk_up, up, true), None);
+        // Device removal clears the same entry by trigger name.
+        sup.record_raw_keyboard(600, 0x5D, true, true, true);
+        sup.forget_trigger("hid:7:101");
+        assert_eq!(sup.decide_from_recorded_ex(700, wk_up, up, true), None);
     }
 
     #[test]

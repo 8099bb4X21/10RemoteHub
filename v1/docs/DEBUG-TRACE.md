@@ -40,7 +40,8 @@ ts=1796433271.957 utc=12:34:31.957 thread=remotehub-tick level=INFO event=inject
 | `app_start` | info | 启动 | `version`、当前 `level` |
 | `key_rx` | info | Raw Input 线程 | `trigger`、`down`、`device`：**按键真正进入 App** |
 | `key_raw_drop` | warn/debug | Raw Input 线程 | `reason=not_accepted_device`（不是当前遥控器）/ `held_without_release`（上一次 key-up 丢了，之后这颗键全被去重吃掉）/ `unmapped_scan`（HID 用法没映射到键名）/ `up_without_down` / `still_held_elsewhere` |
-| `hook` | debug | 低级键盘钩子 | `verdict=remote_swallow`（物理键被吞）/ `other_pass`（放行）/ `no_correlation`（raw input 没及时到，物理键泄漏给前台程序） |
+| `hook` | debug | 低级键盘钩子 | `verdict=remote_record`（Raw Input 已证明确实是遥控器键，吞）/ `other_record`（别的设备，放行）/ `held_fallback`（等不到 Raw Input，按“仍按住”兜底吞）/ `no_correlation`（等不到记录，放行，物理键会泄漏给前台）；`swallow=` 是最终决定 |
+| `key_repair` | warn | 钩子兜底吞掉抬起时 | `trigger`、`engine_notified`：抬起没有 Raw Input 记录，已清掉 `remote_held` 并（必要时）给引擎补发逻辑抬起 |
 | `key_in` | info | 引擎入口 | `trigger`、`down`、`source` |
 | `button` | info | 命中按键后 | `id`、`name`、`down`、`configured`、`layer`、`tap/double/long` 动作详情 |
 | `engine_skip` | warn/debug | 执行前 | `reason=paused / source_not_active / no_active_remote_or_profile / button_not_mapped / button_not_configurable / overlay_consumed / learn_target_mismatch` |
@@ -74,10 +75,29 @@ ts=1796433271.957 utc=12:34:31.957 thread=remotehub-tick level=INFO event=inject
 | 有 `key_rx` + `button` + `action` + `inject_ok`，但前台没反应 | 注入被系统丢弃：看 `inject_ok` 的 `fg=`/`self_il=`，对照 UIPI |
 | `inject_fail` | `SendInput` 明确失败，通常前台是高完整性进程 |
 | 只有 `key_raw_drop reason=held_without_release` | key-up 丢了，`held_keys` 去重把后续按键吃掉 |
+| 有 `key_repair` | 抬起被兜底吞掉且没有 Raw Input，已自动修复；若频繁出现，说明 Raw Input 仍不稳定 |
 | 只有 `hook verdict=no_correlation` | raw input 比钩子晚到，物理键泄漏给前台程序（例如资源管理器弹出右键菜单） |
 | 连 `key_rx` 都没有 | 采集侧：设备没被接受（`not_accepted_device`）或设备掉了（`device_removed`） |
 
-## 7. 代码位置
+## 7. 为什么钩子必须“先等 Raw Input 再吞”（2026-12-07 修复）
+
+1. 低级键盘钩子在**安装它的那个线程**（也就是 Raw Input 线程）里执行；钩子没返回之前，系统不会给这个线程投递本次按键的 `WM_INPUT`。所以“等 6~25 ms 再判定”等不到**本次**事件的记录，只能捞到上一次事件遗留的记录。
+2. 钩子返回 1 后，这次事件不会再生成 Raw Input。
+3. 因此：**按下必须放行**（否则 App 永远收不到按下），**抬起用“仍按住”兜底吞掉**（否则物理键会泄漏给前台程序），然后由钩子**补一次逻辑抬起**给 App。这是“没有设备级接管、只能靠钩子”时唯一自洽的组合。
+4. 曾经的两个 bug：
+   - `hook_flags_to_raw`：钩子的 `LLKHF_EXTENDED(0x01)` 被当成 Raw Input 的 `RI_KEY_E0(0x02)`，`hid:7:101` 被算成 `win:93:0`，补发的抬起清不掉 App 的按键状态；
+   - 兜底吞掉抬起后没有修复，`held_keys` / `remote_held` 永久停在按下，之后每次按下都被吞掉且不产生 Raw Input —— 按键彻底失效，只能重启。
+
+当前实现（`low_level_keyboard_proc`）：
+
+- 先 `drain_raw_input()`，只用**已存在**的 Raw Input 记录判定（`decide_from_recorded_ex(..., false)`）；
+- 最多等 6 ms，再允许 `held_fallback`；
+- 靠兜底吞掉**抬起**时立刻 `key_repair`：清 `remote_held`，并在 App 仍认为按住时补发一次逻辑 key-up；
+- 设备移除时按 trigger 清 `remote_held`，拔插可以恢复。
+
+代价（已知且无法在钩子层消除）：**按下那一次仍会到达前台程序**（例如在资源管理器里按菜单键可能同时弹出右键菜单），因为钩子无法识别按键来自哪台设备。要彻底消除，需要设备级接管（WinUSB）或驱动层过滤。
+
+## 8. 代码位置
 
 | 位置 | 内容 |
 |---|---|

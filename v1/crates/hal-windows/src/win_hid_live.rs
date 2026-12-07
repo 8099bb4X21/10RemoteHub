@@ -194,6 +194,7 @@ mod native {
     use remotehub_core::source::{ChannelHealth, HealthCode, SourceStatus, TransportKind};
     use remotehub_core::trace::TraceLevel;
     use remotehub_core::trace_log;
+    use crate::raw_input::{HookVerdict, WatchKey};
     use std::collections::{BTreeMap, HashMap, HashSet};
     use std::ffi::OsStr;
     use std::mem::size_of;
@@ -216,6 +217,30 @@ mod native {
     };
 
     const LLKHF_UP_BIT: u32 = 0x80;
+
+    /// How long a watched hook event may wait for a Raw Input record to already be queued.
+    ///
+    /// The raw-input thread is normally blocked *inside* this hook, so the record for the current
+    /// event is posted only after the hook returns. The wait therefore only catches records that
+    /// were already pending (typically the previous event), and it must stay short: every watched
+    /// key pays it. Correctness does not depend on it — a swallowed release is repaired below.
+    const RAW_INPUT_DRAIN_WAIT_MS: u32 = 6;
+
+    /// Convert `KBDLLHOOKSTRUCT.flags` (LLKHF_*) to the Raw Input flags the trigger table uses
+    /// (`RI_KEY_E0` = 0x02 extended, `RI_KEY_BREAK` = 0x01 released).
+    ///
+    /// Mixing them up turns `hid:7:101` into `win:93:0`, which then never matches the engine's
+    /// held key and makes the release repair a no-op.
+    fn hook_flags_to_raw(flags: u32) -> u16 {
+        let mut raw = 0u16;
+        if flags & 0x01 != 0 {
+            raw |= 0x02;
+        }
+        if flags & LLKHF_UP_BIT != 0 {
+            raw |= 0x01;
+        }
+        raw
+    }
 
     fn device_name_for_handle(handle: HANDLE) -> Option<String> {
         if handle.is_null() {
@@ -575,6 +600,9 @@ mod native {
         on_event: Arc<dyn Fn(SourceEvent) + Send + Sync>,
         device_cache: HashMap<isize, Option<WinRawDeviceInfo>>,
         held_keys: HashMap<isize, HashSet<String>>,
+        /// Per-device counter for "not our remote" drops, so a normal keyboard cannot flood the
+        /// trace with one line per keystroke.
+        foreign_drops: HashMap<String, u32>,
         last_ready: bool,
     }
 
@@ -585,6 +613,38 @@ mod native {
     impl LoopState {
         fn now_ms(&self) -> u64 {
             self.epoch.elapsed().as_millis() as u64
+        }
+
+        /// Repair a key-up that had to be swallowed without a Raw Input record.
+        ///
+        /// Both `held_keys` and the filter's `remote_held` would otherwise stay "pressed"
+        /// forever, and because a swallowed event never produces Raw Input, every later press of
+        /// the same key would be swallowed before the engine could see it: the button stays dead
+        /// until the process restarts. Clearing the state and telling the engine about the release
+        /// it never received makes one lost record harmless.
+        fn repair_swallowed_release(&mut self, trigger: &str, key: WatchKey) {
+            let mut released = false;
+            for held in self.held_keys.values_mut() {
+                if held.remove(trigger) {
+                    released = true;
+                }
+            }
+            if let Ok(mut sup) = self.suppression.lock() {
+                sup.forget_key(key);
+            }
+            trace_log!(
+                TraceLevel::Warn, "key_repair",
+                "trigger" => trigger,
+                "reason" => "swallowed_release",
+                "engine_notified" => released
+            );
+            if released {
+                (self.on_event)(SourceEvent::Key {
+                    trigger: trigger.to_string(),
+                    down: false,
+                    raw_packet: None,
+                });
+            }
         }
 
         fn accepts_info(conns: &[Connection], info: &WinRawDeviceInfo) -> bool {
@@ -776,15 +836,34 @@ mod native {
                         sup.record_raw_keyboard(now_ms, kb.MakeCode, extended, down, is_remote);
                     }
                     if !is_remote {
-                        trace_log!(
-                            TraceLevel::Debug, "key_raw_drop",
-                            "reason" => "not_accepted_device",
-                            "device" => dev_tag,
-                            "learn" => learn.active,
-                            "vk" => kb.VKey,
-                            "scan" => kb.MakeCode,
-                            "down" => down
-                        );
+                        // Real keyboards and mice produce one event per keystroke; logging every
+                        // one buries the remote's own timeline. Log the first drop per device and
+                        // every 500th afterwards. Our own injected events (`raw:0`, no device
+                        // record) stay unthrottled because they prove SendInput reached Windows.
+                        let should_log = if dev_info.is_some() {
+                            let seen = {
+                                let counter = self
+                                    .foreign_drops
+                                    .entry(dev_tag.clone())
+                                    .or_insert(0);
+                                *counter += 1;
+                                *counter
+                            };
+                            seen == 1 || seen % 500 == 0
+                        } else {
+                            true
+                        };
+                        if should_log {
+                            trace_log!(
+                                TraceLevel::Debug, "key_raw_drop",
+                                "reason" => "not_accepted_device",
+                                "device" => dev_tag,
+                                "learn" => learn.active,
+                                "vk" => kb.VKey,
+                                "scan" => kb.MakeCode,
+                                "down" => down
+                            );
+                        }
                         if !learn.active && self.held_keys.contains_key(&(hdev as isize)) {
                             let conns = self
                                 .accepted_connections
@@ -1028,6 +1107,14 @@ mod native {
                         .collect();
                     triggers.sort();
                     if !triggers.is_empty() {
+                        // A removed device can never deliver the matching key-up, so the filter's
+                        // "still held" entry must go too; otherwise the hook keeps swallowing the
+                        // key after replug.
+                        if let Ok(mut sup) = self.suppression.lock() {
+                            for trigger in &triggers {
+                                sup.forget_trigger(trigger);
+                            }
+                        }
                         (self.on_event)(SourceEvent::CancelKeys(triggers));
                     }
                 } else {
@@ -1118,32 +1205,42 @@ mod native {
                             if let Some((watch_key, down)) = classified {
                                 st.drain_raw_input();
                                 let now_ms = st.now_ms();
-                                let verdict = st
-                                    .suppression
-                                    .lock()
-                                    .ok()
-                                    .and_then(|mut s| s.decide_from_recorded(now_ms, watch_key, down));
-                                let mut decided = verdict;
-                                if let Some(v) = verdict {
-                                    swallow = v;
-                                } else {
-                                    // Brief bounded 6ms wait if WM_INPUT lags slightly behind WH_KEYBOARD_LL
-                                    let wait = unsafe {
-                                        MsgWaitForMultipleObjects(0, ptr::null(), 0, 6, QS_RAWINPUT)
+                                // Strict pass: only a fresh Raw Input record may decide here.
+                                // The "still held" fallback answers immediately, and swallowing
+                                // immediately stops Windows from generating this event's Raw Input
+                                // record — which is how a key-up gets lost forever.
+                                let mut verdict = st.suppression.lock().ok().and_then(|mut s| {
+                                    s.decide_from_recorded_ex(now_ms, watch_key, down, false)
+                                });
+                                if verdict.is_none() {
+                                    // Bounded wait for an already queued Raw Input record.
+                                    let _ = unsafe {
+                                        MsgWaitForMultipleObjects(
+                                            0,
+                                            ptr::null(),
+                                            0,
+                                            RAW_INPUT_DRAIN_WAIT_MS,
+                                            QS_RAWINPUT,
+                                        )
                                     };
                                     st.drain_raw_input();
-                                    if wait == 0 {
-                                        let now2 = st.now_ms();
-                                        decided = st
-                                            .suppression
-                                            .lock()
-                                            .ok()
-                                            .and_then(|mut s| {
-                                                s.decide_from_recorded(now2, watch_key, down)
-                                            });
-                                        swallow = decided.unwrap_or(false);
+                                    let now2 = st.now_ms();
+                                    verdict = st.suppression.lock().ok().and_then(|mut s| {
+                                        s.decide_from_recorded_ex(now2, watch_key, down, true)
+                                    });
+                                    if verdict.is_some_and(HookVerdict::from_fallback) && !down {
+                                        // About to swallow a release nothing else knows about:
+                                        // repair both state machines instead of dead-locking the key.
+                                        if let Some(trigger) = canonical_win_keyboard_trigger(
+                                            info.scanCode as u16,
+                                            info.vkCode as u16,
+                                            hook_flags_to_raw(flags),
+                                        ) {
+                                            st.repair_swallowed_release(&trigger, watch_key);
+                                        }
                                     }
                                 }
+                                swallow = verdict.is_some_and(HookVerdict::swallow);
                                 // The hook decides whether the remote's own keystroke reaches
                                 // Windows. "no_correlation" means the raw record was late or
                                 // missing, so the physical key leaked to the foreground app.
@@ -1154,11 +1251,13 @@ mod native {
                                     "down" => down,
                                     "flags" => flags,
                                     "watch" => format!("{watch_key:?}"),
-                                    "verdict" => match decided {
-                                        Some(true) => "remote_swallow",
-                                        Some(false) => "other_pass",
+                                    "verdict" => match verdict {
+                                        Some(HookVerdict::RemoteRecord) => "remote_record",
+                                        Some(HookVerdict::OtherRecord) => "other_record",
+                                        Some(HookVerdict::HeldFallback) => "held_fallback",
                                         None => "no_correlation",
-                                    }
+                                    },
+                                    "swallow" => swallow
                                 );
                             }
                         }
@@ -1256,6 +1355,7 @@ mod native {
                     on_event,
                     device_cache: HashMap::new(),
                     held_keys: HashMap::new(),
+                    foreign_drops: HashMap::new(),
                     last_ready: false,
                 };
                 st.refresh_presence(true);
@@ -1306,6 +1406,35 @@ mod native {
                 size_of::<RAWINPUTDEVICE>() as u32,
             );
             DestroyWindow(hwnd);
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn hook_flags_map_to_raw_input_flags() {
+            // LLKHF_EXTENDED = 0x01, LLKHF_UP = 0x80; Raw Input uses RI_KEY_E0 = 0x02,
+            // RI_KEY_BREAK = 0x01. Mixing them up silently renames `hid:7:101` to `win:93:0`.
+            assert_eq!(hook_flags_to_raw(0x00), 0x00);
+            assert_eq!(hook_flags_to_raw(0x01), 0x02);
+            assert_eq!(hook_flags_to_raw(0x80), 0x01);
+            assert_eq!(hook_flags_to_raw(0x81), 0x03);
+        }
+
+        #[test]
+        fn repair_names_the_same_trigger_as_raw_input() {
+            // Menu key: scan 0x5D, VK_APPS, extended. A repair with `win:93:0` would clear
+            // nothing, because the engine holds this key as `hid:7:101`.
+            assert_eq!(
+                canonical_win_keyboard_trigger(0x5D, 0x5D, hook_flags_to_raw(0x01)).as_deref(),
+                Some("hid:7:101")
+            );
+            assert_eq!(
+                canonical_win_keyboard_trigger(0x5D, 0x5D, hook_flags_to_raw(0x81)).as_deref(),
+                Some("hid:7:101")
+            );
         }
     }
 }

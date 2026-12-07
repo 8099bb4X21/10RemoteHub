@@ -376,6 +376,24 @@ impl SuppressionFilter {
         }
     }
 
+    /// Forget that one key is still held by the remote.
+    ///
+    /// Used when a key-up was swallowed without ever producing a Raw Input record (the release is
+    /// gone, so nothing will ever clear the entry) and when the owning device disappears.
+    pub fn forget_key(&mut self, key: WatchKey) {
+        self.remote_held.remove(&key);
+    }
+
+    /// Same as [`Self::forget_key`] for a trigger name (`hid:7:101`, `hid:12:233`, `win:...`).
+    pub fn forget_trigger(&mut self, trigger: &str) {
+        if let Some((scan, extended)) = windows_scan_for_trigger(trigger) {
+            self.remote_held.remove(&WatchKey::Scan(scan, extended));
+        }
+        if let Some(vk) = windows_vk_for_consumer_trigger(trigger) {
+            self.remote_held.remove(&WatchKey::Vk(vk));
+        }
+    }
+
     pub fn classify_hook_key(&self, vk: u16, scan: u16, flags: u32) -> Option<(WatchKey, bool)> {
         if (flags & (LLKHF_INJECTED | LLKHF_LOWER_IL_INJECTED)) != 0 {
             return None;
@@ -398,6 +416,24 @@ impl SuppressionFilter {
     /// - `Some(false)` => proven non-remote key (PASS THROUGH)
     /// - `None` => no raw event correlated yet (wait briefly then fail-open to PASS THROUGH)
     pub fn decide_from_recorded(&mut self, now_ms: u64, key: WatchKey, down: bool) -> Option<bool> {
+        self.decide_from_recorded_ex(now_ms, key, down, true)
+            .map(HookVerdict::swallow)
+    }
+
+    /// Correlation with an explicit switch for the "still held" fallback.
+    ///
+    /// The hook must call this with `allow_held_fallback = false` first. The fallback answers
+    /// from `remote_held` **immediately**, and swallowing immediately means Windows never
+    /// generates the Raw Input record for that event: a key-up would be lost forever, leaving the
+    /// key stuck down in both this filter and the engine. Only after giving Raw Input a bounded
+    /// wait may the hook fall back.
+    pub fn decide_from_recorded_ex(
+        &mut self,
+        now_ms: u64,
+        key: WatchKey,
+        down: bool,
+        allow_held_fallback: bool,
+    ) -> Option<HookVerdict> {
         self.prune(now_ms);
         if let Some(idx) = self
             .recent
@@ -405,15 +441,46 @@ impl SuppressionFilter {
             .position(|&(_, k, d, _)| k == key && d == down)
         {
             let (_, _, _, is_remote) = self.recent.remove(idx).unwrap();
-            return Some(is_remote);
+            return Some(if is_remote {
+                HookVerdict::RemoteRecord
+            } else {
+                HookVerdict::OtherRecord
+            });
+        }
+        if !allow_held_fallback {
+            return None;
         }
         if self.remote_held.contains(&key) && !self.other_held.contains(&key) {
-            return Some(true);
+            return Some(HookVerdict::HeldFallback);
         }
         if self.other_held.contains(&key) && !self.remote_held.contains(&key) {
-            return Some(false);
+            return Some(HookVerdict::OtherRecord);
         }
         None
+    }
+}
+
+/// Outcome of matching one hook event against the recently recorded Raw Input events.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HookVerdict {
+    /// A fresh Raw Input record proved the key comes from an accepted remote: swallow it.
+    RemoteRecord,
+    /// A fresh Raw Input record proved the key comes from another device: pass it through.
+    OtherRecord,
+    /// No fresh record; the key is still marked held by the remote. Swallow, but note that the
+    /// matching Raw Input event will never arrive, so the release must be repaired by hand.
+    HeldFallback,
+}
+
+impl HookVerdict {
+    /// Whether the foreground app must not see this key.
+    pub fn swallow(self) -> bool {
+        !matches!(self, HookVerdict::OtherRecord)
+    }
+
+    /// Whether the answer came from the held set instead of a fresh Raw Input record.
+    pub fn from_fallback(self) -> bool {
+        matches!(self, HookVerdict::HeldFallback)
     }
 }
 
