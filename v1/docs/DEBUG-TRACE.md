@@ -41,6 +41,7 @@ ts=1796433271.957 utc=12:34:31.957 thread=remotehub-tick level=INFO event=inject
 | `key_rx` | info | Raw Input 线程 | `trigger`、`down`、`device`：**按键真正进入 App** |
 | `key_raw_drop` | warn/debug | Raw Input 线程 | `reason=not_accepted_device`（不是当前遥控器）/ `held_without_release`（上一次 key-up 丢了，之后这颗键全被去重吃掉）/ `unmapped_scan`（HID 用法没映射到键名）/ `up_without_down` / `still_held_elsewhere` |
 | `hook` | debug | 低级键盘钩子 | `verdict=remote_record`（Raw Input 已证明确实是遥控器键，吞）/ `other_record`（别的设备，放行）/ `held_fallback`（等不到 Raw Input，按“仍按住”兜底吞）/ `no_correlation`（等不到记录，放行，物理键会泄漏给前台）；`swallow=` 是最终决定 |
+| `key_leak` | warn | Raw Input 线程 | 这次按下既到了 App、也到了前台程序（物理键泄漏）——一次按键触发两个动作的直接证据；`leaks=` 为本次运行累计次数 |
 | `key_repair` | warn | 钩子兜底吞掉抬起时 | `trigger`、`engine_notified`：抬起没有 Raw Input 记录，已清掉 `remote_held` 并（必要时）给引擎补发逻辑抬起 |
 | `key_in` | info | 引擎入口 | `trigger`、`down`、`source` |
 | `button` | info | 命中按键后 | `id`、`name`、`down`、`configured`、`layer`、`tap/double/long` 动作详情 |
@@ -75,6 +76,7 @@ ts=1796433271.957 utc=12:34:31.957 thread=remotehub-tick level=INFO event=inject
 | 有 `key_rx` + `button` + `action` + `inject_ok`，但前台没反应 | 注入被系统丢弃：看 `inject_ok` 的 `fg=`/`self_il=`，对照 UIPI |
 | `inject_fail` | `SendInput` 明确失败，通常前台是高完整性进程 |
 | 只有 `key_raw_drop reason=held_without_release` | key-up 丢了，`held_keys` 去重把后续按键吃掉 |
+| 有 `key_leak` | 物理键泄漏：钩子不得不放行这次按下（钩子内无法证明本次事件来自哪台设备），前台程序和映射动作会同时生效 |
 | 有 `key_repair` | 抬起被兜底吞掉且没有 Raw Input，已自动修复；若频繁出现，说明 Raw Input 仍不稳定 |
 | 只有 `hook verdict=no_correlation` | raw input 比钩子晚到，物理键泄漏给前台程序（例如资源管理器弹出右键菜单） |
 | 连 `key_rx` 都没有 | 采集侧：设备没被接受（`not_accepted_device`）或设备掉了（`device_removed`） |
@@ -97,7 +99,21 @@ ts=1796433271.957 utc=12:34:31.957 thread=remotehub-tick level=INFO event=inject
 
 代价（已知且无法在钩子层消除）：**按下那一次仍会到达前台程序**（例如在资源管理器里按菜单键可能同时弹出右键菜单），因为钩子无法识别按键来自哪台设备。要彻底消除，需要设备级接管（WinUSB）或驱动层过滤。
 
-## 8. 代码位置
+## 8. HID 接口探针（只读，判断能否做“按键独占”）
+
+```bat
+"C:\Program Files\10RemoteHub\10RemoteHub.exe" --probe-hid 1915:1025 --probe-seconds 10
+```
+
+- 只枚举 `VID:PID` 的 HID 接口，**共享只读打开**，不绑驱动、不改设备状态；系统照常收到按键。
+- 每个接口输出 `usage_page/usage`、`InputReportByteLength`、打开错误码，以及期间抓到的报文（hex + boot 键盘解读）。
+- 结果同时写入 `<配置目录>/logs/hid-probe.log`。
+- 典型判读：
+  - `MI_02 open_failed err=5` = `ERROR_ACCESS_DENIED`：Windows 不允许用户态直接打开键盘集合；要读它必须先绑 WinUSB（即“接管”）。
+  - `MI_03 usage=12/1 report_bytes=3` 能打开：Consumer（音量/媒体）接口可以直接读。
+  - `open_failed err=5` 也说明该接口仍归系统 HID 驱动，**没有**被接管。
+
+## 9. 代码位置
 
 | 位置 | 内容 |
 |---|---|

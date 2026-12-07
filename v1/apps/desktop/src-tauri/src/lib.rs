@@ -3245,6 +3245,43 @@ pub fn run_list_devices() {
     println!("{}", serde_json::to_string_pretty(&out).unwrap_or_default());
 }
 
+/// `10RemoteHub --probe-hid 1915:1025 [--probe-seconds N]`: read-only HID capability probe.
+///
+/// Answers "can this receiver's key interface be read by the app?" **without** binding any driver:
+/// usage page/usage, input report length, and a few real reports as hex. The result is printed and
+/// also written to `<config>/logs/hid-probe.log` because the release binary is GUI-subsystem.
+pub fn run_hid_probe(spec: &str, seconds: u64) -> i32 {
+    #[cfg(target_os = "windows")]
+    {
+        let Some((vid, pid)) = remotehub_hal_windows::hid_probe::parse_vid_pid(spec) else {
+            eprintln!("用法：--probe-hid VID:PID（十六进制，如 1915:1025）");
+            return 2;
+        };
+        match remotehub_hal_windows::hid_probe::probe(vid, pid, seconds.clamp(1, 60)) {
+            Ok(interfaces) => {
+                let json = serde_json::to_string_pretty(&interfaces).unwrap_or_default();
+                let dir = default_config_dir().join("logs");
+                let _ = std::fs::create_dir_all(&dir);
+                let path = dir.join("hid-probe.log");
+                let _ = std::fs::write(&path, &json);
+                println!("{json}");
+                println!("written: {}", path.display());
+                0
+            }
+            Err(err) => {
+                eprintln!("{err}");
+                1
+            }
+        }
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = (spec, seconds);
+        eprintln!("HID 探针仅支持 Windows");
+        2
+    }
+}
+
 /// `10RemoteHub --check-virtual-mic`: 「检查虚拟声卡」 from the command line (JSON on stdout).
 /// Exit code 0 when the tone came back, 1 when it did not, 2 when the check could not run.
 pub fn run_check_virtual_mic() -> i32 {

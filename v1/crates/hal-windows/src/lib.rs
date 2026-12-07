@@ -2,6 +2,7 @@
 //! decoupled key/voice health model (zero fake green lights), and Raw Input canonicalizer.
 
 pub mod ble_voice;
+pub mod hid_probe;
 pub mod keytap;
 pub mod raw_input;
 pub mod vmic_state;
@@ -282,6 +283,23 @@ mod tests {
         sup.record_raw_keyboard(600, 0x5D, true, true, true);
         sup.forget_trigger("hid:7:101");
         assert_eq!(sup.decide_from_recorded_ex(700, wk_up, up, true), None);
+    }
+
+    /// A physical key that the hook let through and that turns out to be the remote is a "leak":
+    /// the foreground app acts on it too. The same pass for a real keyboard key is not a leak.
+    #[test]
+    fn a_passed_key_is_a_leak_only_when_the_raw_record_is_the_remote() {
+        let mut sup = SuppressionFilter::default();
+        sup.set_triggers(&["hid:7:80".into()]);
+        let (wk, down) = sup.classify_hook_key(0x25, 0x4B, 0x01).unwrap();
+        sup.note_hook_pass(100, wk, down);
+        // Same arrow, but the record comes from the user's main keyboard: consumed, not a leak.
+        assert!(!sup.record_raw_keyboard(105, 0x4B, true, true, false));
+        // Remote arrow: the pass is matched and reported.
+        sup.note_hook_pass(200, wk, down);
+        assert!(sup.record_raw_keyboard(205, 0x4B, true, true, true));
+        // No pass recorded -> nothing to report.
+        assert!(!sup.record_raw_keyboard(300, 0x4B, true, true, true));
     }
 
     #[test]

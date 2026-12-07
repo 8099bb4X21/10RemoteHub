@@ -269,8 +269,17 @@ pub struct SuppressionFilter {
     recent: VecDeque<(u64, WatchKey, bool, bool)>,
     remote_held: BTreeSet<WatchKey>,
     other_held: BTreeSet<WatchKey>,
+    /// Watched keys the hook deliberately let through, waiting for their Raw Input record.
+    ///
+    /// When the record turns out to come from an accepted remote, the physical key reached the
+    /// foreground app as well: that is a "leak" and the concrete cause of a double action
+    /// (e.g. the remote's Left both moves the caret and changes the volume).
+    passed: VecDeque<(u64, WatchKey, bool)>,
     window_ms: u64,
 }
+
+/// How long a "hook let this key through" mark may wait for its Raw Input record.
+const HOOK_PASS_WINDOW_MS: u64 = 120;
 
 impl Default for SuppressionFilter {
     fn default() -> Self {
@@ -281,6 +290,7 @@ impl Default for SuppressionFilter {
             recent: VecDeque::with_capacity(128),
             remote_held: BTreeSet::new(),
             other_held: BTreeSet::new(),
+            passed: VecDeque::with_capacity(16),
             window_ms: 55,
         }
     }
@@ -327,9 +337,27 @@ impl SuppressionFilter {
         }
     }
 
-    pub fn record_raw_keyboard(&mut self, now_ms: u64, scan: u16, extended: bool, down: bool, is_remote: bool) {
+    pub fn record_raw_keyboard(
+        &mut self,
+        now_ms: u64,
+        scan: u16,
+        extended: bool,
+        down: bool,
+        is_remote: bool,
+    ) -> bool {
         self.prune(now_ms);
         let key = WatchKey::Scan(scan, extended);
+        // Did the hook let this very event through? Consume the mark (whatever the device) so a
+        // later remote press cannot inherit it, and report a leak only for the accepted remote.
+        let mut leaked = false;
+        if let Some(idx) = self
+            .passed
+            .iter()
+            .position(|&(_, k, d)| k == key && d == down)
+        {
+            self.passed.remove(idx);
+            leaked = is_remote;
+        }
         if self.recent.len() >= 128 {
             self.recent.pop_front();
         }
@@ -344,6 +372,27 @@ impl SuppressionFilter {
         } else {
             held.remove(&key);
         }
+        leaked
+    }
+
+    /// Remember that the hook passed a watched key to the foreground app.
+    ///
+    /// The matching Raw Input record arrives a few milliseconds later; if it belongs to the
+    /// remote, the key reached both the app and Windows, which is what makes a mapped button act
+    /// twice (the remote's Left moves the caret *and* the injected Volume Up fires).
+    pub fn note_hook_pass(&mut self, now_ms: u64, key: WatchKey, down: bool) {
+        let cutoff = now_ms.saturating_sub(HOOK_PASS_WINDOW_MS);
+        while let Some(&(ts, _, _)) = self.passed.front() {
+            if ts < cutoff {
+                self.passed.pop_front();
+            } else {
+                break;
+            }
+        }
+        if self.passed.len() >= 64 {
+            self.passed.pop_front();
+        }
+        self.passed.push_back((now_ms, key, down));
     }
 
     pub fn record_raw_consumer(&mut self, now_ms: u64, trigger: &str, down: bool, is_remote: bool) {

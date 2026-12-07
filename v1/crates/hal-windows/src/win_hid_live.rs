@@ -603,6 +603,8 @@ mod native {
         /// Per-device counter for "not our remote" drops, so a normal keyboard cannot flood the
         /// trace with one line per keystroke.
         foreign_drops: HashMap<String, u32>,
+        /// Remote keys that reached Windows as well (the hook had to let them through).
+        leak_count: u64,
         last_ready: bool,
     }
 
@@ -832,9 +834,19 @@ mod native {
                     let down = (kb.Flags & 0x01) == 0; // RI_KEY_BREAK = 1
                     let extended = (kb.Flags & 0x02) != 0; // RI_KEY_E0 = 2
                     let now_ms = self.now_ms();
-                    if let Ok(mut sup) = self.suppression.lock() {
-                        sup.record_raw_keyboard(now_ms, kb.MakeCode, extended, down, is_remote);
-                    }
+                    let leaked = self
+                        .suppression
+                        .lock()
+                        .map(|mut sup| {
+                            sup.record_raw_keyboard(
+                                now_ms,
+                                kb.MakeCode,
+                                extended,
+                                down,
+                                is_remote,
+                            )
+                        })
+                        .unwrap_or(false);
                     if !is_remote {
                         // Real keyboards and mice produce one event per keystroke; logging every
                         // one buries the remote's own timeline. Log the first drop per device and
@@ -886,6 +898,18 @@ mod native {
                         );
                         return;
                     };
+                    if leaked {
+                        self.leak_count = self.leak_count.saturating_add(1);
+                        trace_log!(
+                            TraceLevel::Warn, "key_leak",
+                            "trigger" => &trigger,
+                            "device" => dev_tag,
+                            "vk" => kb.VKey,
+                            "scan" => kb.MakeCode,
+                            "down" => down,
+                            "leaks" => self.leak_count
+                        );
+                    }
                     let hdev_key = hdev as isize;
                     if down {
                         let held = self.held_keys.entry(hdev_key).or_default();
@@ -1241,6 +1265,14 @@ mod native {
                                     }
                                 }
                                 swallow = verdict.is_some_and(HookVerdict::swallow);
+                                if !swallow {
+                                    // Remember the pass so the Raw Input side can tell a real
+                                    // keyboard key from a remote key that also reached Windows.
+                                    let pass_ms = st.now_ms();
+                                    if let Ok(mut sup) = st.suppression.lock() {
+                                        sup.note_hook_pass(pass_ms, watch_key, down);
+                                    }
+                                }
                                 // The hook decides whether the remote's own keystroke reaches
                                 // Windows. "no_correlation" means the raw record was late or
                                 // missing, so the physical key leaked to the foreground app.
@@ -1356,6 +1388,7 @@ mod native {
                     device_cache: HashMap::new(),
                     held_keys: HashMap::new(),
                     foreign_drops: HashMap::new(),
+                    leak_count: 0,
                     last_ready: false,
                 };
                 st.refresh_presence(true);

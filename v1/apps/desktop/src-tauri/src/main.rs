@@ -7,6 +7,8 @@ fn main() {
     let mut smoke = false;
     let mut check_virtual_mic = false;
     let mut list_devices = false;
+    let mut probe_hid: Option<String> = None;
+    let mut probe_seconds: u64 = 10;
     let mut mapping_e2e = false;
     let mut start_hidden = false;
     let mut config_dir: Option<PathBuf> = None;
@@ -17,6 +19,18 @@ fn main() {
             "--smoke" => smoke = true,
             "--check-virtual-mic" => check_virtual_mic = true,
             "--list-devices" => list_devices = true,
+            "--probe-hid" => {
+                if let Some(val) = args.get(i + 1) {
+                    probe_hid = Some(val.clone());
+                    i += 1;
+                }
+            }
+            "--probe-seconds" => {
+                if let Some(val) = args.get(i + 1) {
+                    probe_seconds = val.parse::<u64>().unwrap_or(10);
+                    i += 1;
+                }
+            }
             "--mapping-e2e" => mapping_e2e = true,
             "--start-hidden" => start_hidden = true,
             "--config-dir" => {
@@ -53,6 +67,9 @@ fn main() {
     if list_devices {
         remotehub_desktop_lib::run_list_devices();
         return;
+    }
+    if let Some(spec) = probe_hid {
+        std::process::exit(remotehub_desktop_lib::run_hid_probe(&spec, probe_seconds));
     }
     if check_virtual_mic {
         std::process::exit(remotehub_desktop_lib::run_check_virtual_mic());
