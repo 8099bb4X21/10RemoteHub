@@ -87,6 +87,9 @@ mod native {
     /// instead of firing a 0-ms single-batch SendInput that Windows 10/11 frequently drops.
     static ALT_HELD: AtomicBool = AtomicBool::new(false);
     static LAST_ALT_DOWN: Mutex<Option<Instant>> = Mutex::new(None);
+    use remotehub_core::trace::TraceLevel;
+    use remotehub_core::trace_log;
+    use windows_sys::Win32::Foundation::GetLastError;
     use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
         INPUT, INPUT_0, INPUT_KEYBOARD, INPUT_MOUSE, KEYBDINPUT, KEYEVENTF_EXTENDEDKEY,
         KEYEVENTF_KEYUP, KEYEVENTF_UNICODE, MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP,
@@ -95,13 +98,44 @@ mod native {
         SendInput,
     };
 
-    fn send_inputs(inputs: &[INPUT]) -> Result<(), String> {
+    /// Send one batch and trace both the outcome and the window it was aimed at.
+    ///
+    /// `op` names the caller (`tap`, `send`, `media`, `mouse`, ...) so the trace can tell a key
+    /// chord apart from a cursor move. The foreground snapshot matters because `SendInput` has no
+    /// reliable UIPI error: a refused batch can look exactly like a delivered one.
+    fn send_inputs(inputs: &[INPUT], op: &str) -> Result<(), String> {
         if inputs.is_empty() {
             return Ok(());
         }
         let sent = unsafe { SendInput(inputs.len() as u32, inputs.as_ptr(), size_of::<INPUT>() as i32) };
         if sent == 0 {
+            let err = unsafe { GetLastError() };
+            trace_log!(
+                TraceLevel::Warn, "inject_fail",
+                "op" => op,
+                "want" => inputs.len(),
+                "err" => format!("{err:#x}"),
+                "fg" => crate::win_fg::foreground_snapshot(),
+                "mods" => crate::win_fg::modifier_state()
+            );
             return Err("无法发送按键（可能目标窗口具有更高权限，请以管理员身份运行或切换窗口）".to_string());
+        }
+        if (sent as usize) < inputs.len() {
+            trace_log!(
+                TraceLevel::Warn, "inject_partial",
+                "op" => op,
+                "want" => inputs.len(),
+                "sent" => sent,
+                "fg" => crate::win_fg::foreground_snapshot()
+            );
+        } else {
+            trace_log!(
+                TraceLevel::Debug, "inject_ok",
+                "op" => op,
+                "want" => inputs.len(),
+                "fg" => crate::win_fg::foreground_snapshot(),
+                "mods" => crate::win_fg::modifier_state()
+            );
         }
         Ok(())
     }
@@ -142,7 +176,13 @@ mod native {
             let (vk, ext) = win_vk_code(k).ok_or_else(|| format!("Windows 不支持此按键：{k}"))?;
             batch.push(key_input(vk, ext, down));
         }
-        send_inputs(&batch)?;
+        trace_log!(
+            TraceLevel::Debug, "send_keys",
+            "down" => down,
+            "keys" => keys.join("+"),
+            "alt_held" => ALT_HELD.load(Ordering::SeqCst)
+        );
+        send_inputs(&batch, "send")?;
         if touches_alt {
             ALT_HELD.store(down, Ordering::SeqCst);
             if down {
@@ -159,6 +199,11 @@ mod native {
         for k in keys {
             parsed.push(win_vk_code(k).ok_or_else(|| format!("Windows 不支持此按键：{k}"))?);
         }
+        trace_log!(
+            TraceLevel::Debug, "tap_keys",
+            "keys" => keys.join("+"),
+            "slow_path" => ALT_HELD.load(Ordering::SeqCst)
+        );
         if ALT_HELD.load(Ordering::SeqCst) {
             if let Ok(guard) = LAST_ALT_DOWN.lock() {
                 if let Some(at) = *guard {
@@ -178,9 +223,9 @@ mod native {
                 .rev()
                 .map(|&(vk, ext)| key_input(vk, ext, false))
                 .collect();
-            send_inputs(&downs)?;
+            send_inputs(&downs, "tap_down")?;
             std::thread::sleep(Duration::from_millis(25));
-            return send_inputs(&ups);
+            return send_inputs(&ups, "tap_up");
         }
         let mut batch = Vec::with_capacity(keys.len() * 2);
         for &(vk, ext) in &parsed {
@@ -189,13 +234,14 @@ mod native {
         for &(vk, ext) in parsed.iter().rev() {
             batch.push(key_input(vk, ext, false));
         }
-        send_inputs(&batch)
+        send_inputs(&batch, "tap")
     }
 
     pub fn send_media(op: &str) -> Result<(), String> {
         let vk = win_media_vk(op).ok_or_else(|| format!("未知媒体操作：{op}"))?;
+        trace_log!(TraceLevel::Debug, "send_media", "op" => op);
         let batch = [key_input(vk, true, true), key_input(vk, true, false)];
-        send_inputs(&batch)
+        send_inputs(&batch, "media")
     }
 
     pub fn scroll(up: bool) -> Result<(), String> {
@@ -213,7 +259,7 @@ mod native {
                 },
             },
         };
-        send_inputs(&[input])
+        send_inputs(&[input], "scroll")
     }
 
     pub fn mouse_button(button: MouseAction, down: bool) -> Result<(), String> {
@@ -238,7 +284,7 @@ mod native {
                 },
             },
         };
-        send_inputs(&[input])
+        send_inputs(&[input], "mouse")
     }
 
     pub fn mouse_double_click() -> Result<(), String> {
@@ -266,7 +312,7 @@ mod native {
                 },
             },
         };
-        send_inputs(&[input])
+        send_inputs(&[input], "mouse_move")
     }
 
     /// Put `text` on the clipboard as `CF_UNICODETEXT`.
@@ -317,6 +363,14 @@ mod native {
     }
 
     pub fn type_text(text: &str, enter: bool) -> Result<(), String> {
+        // Text content is never logged: only its shape, so a trace can still tell an empty string
+        // from a pasted paragraph and a single line from a multi-line clipboard fallback.
+        trace_log!(
+            TraceLevel::Info, "type_text",
+            "shape" => remotehub_core::trace::text_shape(text),
+            "path" => if text.contains(['\n', '\r']) { "clipboard" } else { "unicode" },
+            "enter" => enter
+        );
         // Line breaks typed as characters do not become new lines in browsers and chat boxes:
         // multi-line text is pasted like v0.3.1 `input_text` (it stays on the clipboard).
         if text.contains(['\n', '\r']) {
@@ -354,7 +408,7 @@ mod native {
                 },
             });
         }
-        send_inputs(&batch)?;
+        send_inputs(&batch, "text")?;
         if enter {
             tap_keys(&["enter".to_string()])?;
         }

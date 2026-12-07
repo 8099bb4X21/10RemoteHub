@@ -192,6 +192,8 @@ mod native {
     use remotehub_core::model::RawKeyPacket;
     use remotehub_core::protocols::RECEIVER_0416_0602;
     use remotehub_core::source::{ChannelHealth, HealthCode, SourceStatus, TransportKind};
+    use remotehub_core::trace::TraceLevel;
+    use remotehub_core::trace_log;
     use std::collections::{BTreeMap, HashMap, HashSet};
     use std::ffi::OsStr;
     use std::mem::size_of;
@@ -753,7 +755,18 @@ mod native {
 
                 if raw.header.dwType == RIM_TYPEKEYBOARD {
                     let kb = raw.data.keyboard;
+                    let dev_tag = dev_info
+                        .as_ref()
+                        .map(|info| format!("{}:{:04X}:{:04X}", info.transport, info.vid, info.pid))
+                        .unwrap_or_else(|| format!("raw:{}", hdev as isize));
                     if kb.VKey == 0xFF || kb.MakeCode == 0 {
+                        trace_log!(
+                            TraceLevel::Debug, "key_raw_drop",
+                            "reason" => "invalid_report",
+                            "device" => dev_tag,
+                            "vk" => kb.VKey,
+                            "scan" => kb.MakeCode
+                        );
                         return;
                     }
                     let down = (kb.Flags & 0x01) == 0; // RI_KEY_BREAK = 1
@@ -763,6 +776,15 @@ mod native {
                         sup.record_raw_keyboard(now_ms, kb.MakeCode, extended, down, is_remote);
                     }
                     if !is_remote {
+                        trace_log!(
+                            TraceLevel::Debug, "key_raw_drop",
+                            "reason" => "not_accepted_device",
+                            "device" => dev_tag,
+                            "learn" => learn.active,
+                            "vk" => kb.VKey,
+                            "scan" => kb.MakeCode,
+                            "down" => down
+                        );
                         if !learn.active && self.held_keys.contains_key(&(hdev as isize)) {
                             let conns = self
                                 .accepted_connections
@@ -775,12 +797,29 @@ mod native {
                     }
                     let Some(trigger) = canonical_win_keyboard_trigger(kb.MakeCode, kb.VKey, kb.Flags)
                     else {
+                        trace_log!(
+                            TraceLevel::Warn, "key_raw_drop",
+                            "reason" => "unmapped_scan",
+                            "device" => dev_tag,
+                            "vk" => kb.VKey,
+                            "scan" => kb.MakeCode,
+                            "flags" => kb.Flags
+                        );
                         return;
                     };
                     let hdev_key = hdev as isize;
                     if down {
                         let held = self.held_keys.entry(hdev_key).or_default();
                         if !held.insert(trigger.clone()) {
+                            // A previous key-up never cleared the hold: every later press of this
+                            // trigger is dropped until the device is removed. This is the exact
+                            // shape of "the button works once and then goes dead".
+                            trace_log!(
+                                TraceLevel::Warn, "key_raw_drop",
+                                "reason" => "held_without_release",
+                                "device" => dev_tag,
+                                "trigger" => trigger
+                            );
                             return; // Ignore OS auto-repeat; runtime engine owns hold-repeat
                         }
                     } else {
@@ -789,6 +828,12 @@ mod native {
                             .get_mut(&hdev_key)
                             .is_some_and(|held| held.remove(&trigger));
                         if !removed {
+                            trace_log!(
+                                TraceLevel::Debug, "key_raw_drop",
+                                "reason" => "up_without_down",
+                                "device" => dev_tag,
+                                "trigger" => trigger
+                            );
                             return;
                         }
                         // Emit logical key-up ONLY when the last physical accepted device holding
@@ -798,6 +843,12 @@ mod native {
                             .iter()
                             .any(|(&other, keys)| other != hdev_key && keys.contains(&trigger));
                         if still_held_elsewhere {
+                            trace_log!(
+                                TraceLevel::Debug, "key_raw_drop",
+                                "reason" => "still_held_elsewhere",
+                                "device" => dev_tag,
+                                "trigger" => trigger
+                            );
                             return;
                         }
                     }
@@ -823,6 +874,12 @@ mod native {
                         press_hex: if down { hex.clone() } else { String::new() },
                         release_hex: if down { String::new() } else { hex },
                     };
+                    trace_log!(
+                        TraceLevel::Info, "key_rx",
+                        "trigger" => &trigger,
+                        "down" => down,
+                        "device" => format!("{hid_transport}:{vid:04X}:{pid:04X}")
+                    );
                     (self.on_event)(SourceEvent::Key {
                         trigger,
                         down,
@@ -896,6 +953,12 @@ mod native {
                     if let Ok(mut sup) = self.suppression.lock() {
                         sup.record_raw_consumer(now_ms, &trigger, false, true);
                     }
+                    trace_log!(
+                        TraceLevel::Info, "key_rx",
+                        "trigger" => &trigger,
+                        "down" => false,
+                        "device" => format!("{hid_transport}:{vid:04X}:{pid:04X}")
+                    );
                     let parsed = RawKeyPacket::parse_hid_trigger(&trigger);
                     (self.on_event)(SourceEvent::Key {
                         trigger,
@@ -921,6 +984,12 @@ mod native {
                     if let Ok(mut sup) = self.suppression.lock() {
                         sup.record_raw_consumer(now_ms, &trigger, true, true);
                     }
+                    trace_log!(
+                        TraceLevel::Info, "key_rx",
+                        "trigger" => &trigger,
+                        "down" => true,
+                        "device" => format!("{hid_transport}:{vid:04X}:{pid:04X}")
+                    );
                     (self.on_event)(SourceEvent::Key {
                         trigger,
                         down: true,
@@ -948,6 +1017,11 @@ mod native {
                 // not still actively held by another accepted device (R5-18, R7-14)!
                 self.device_cache.remove(&hdev);
                 if let Some(held) = self.held_keys.remove(&hdev) {
+                    trace_log!(
+                        TraceLevel::Warn, "device_removed",
+                        "handle" => hdev as isize,
+                        "held" => held.len()
+                    );
                     let mut triggers: Vec<String> = held
                         .into_iter()
                         .filter(|t| !self.held_keys.values().any(|other| other.contains(t)))
@@ -956,7 +1030,11 @@ mod native {
                     if !triggers.is_empty() {
                         (self.on_event)(SourceEvent::CancelKeys(triggers));
                     }
+                } else {
+                    trace_log!(TraceLevel::Debug, "device_removed", "handle" => hdev as isize);
                 }
+            } else {
+                trace_log!(TraceLevel::Debug, "device_arrived", "handle" => hdev as isize);
             }
             self.refresh_presence(false);
         }
@@ -1045,6 +1123,7 @@ mod native {
                                     .lock()
                                     .ok()
                                     .and_then(|mut s| s.decide_from_recorded(now_ms, watch_key, down));
+                                let mut decided = verdict;
                                 if let Some(v) = verdict {
                                     swallow = v;
                                 } else {
@@ -1055,16 +1134,32 @@ mod native {
                                     st.drain_raw_input();
                                     if wait == 0 {
                                         let now2 = st.now_ms();
-                                        swallow = st
+                                        decided = st
                                             .suppression
                                             .lock()
                                             .ok()
                                             .and_then(|mut s| {
                                                 s.decide_from_recorded(now2, watch_key, down)
-                                            })
-                                            .unwrap_or(false);
+                                            });
+                                        swallow = decided.unwrap_or(false);
                                     }
                                 }
+                                // The hook decides whether the remote's own keystroke reaches
+                                // Windows. "no_correlation" means the raw record was late or
+                                // missing, so the physical key leaked to the foreground app.
+                                trace_log!(
+                                    TraceLevel::Debug, "hook",
+                                    "vk" => info.vkCode,
+                                    "scan" => info.scanCode,
+                                    "down" => down,
+                                    "flags" => flags,
+                                    "watch" => format!("{watch_key:?}"),
+                                    "verdict" => match decided {
+                                        Some(true) => "remote_swallow",
+                                        Some(false) => "other_pass",
+                                        None => "no_correlation",
+                                    }
+                                );
                             }
                         }
                     }

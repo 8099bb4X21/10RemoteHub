@@ -50,6 +50,11 @@ description: Operate and troubleshoot 10RemoteHub 1.0 via 10remotehub-cli and re
 | `permissions.accessibility_granted: false` / `input_monitoring_granted: false` | macOS 缺「辅助功能」（执行映射）或「输入监控」（读取普通遥控器、添加时试按）：引导用户到系统设置打开开关后重开 App。 |
 | 界面提示「蓝牙棒暂时打不开」（macOS） | 外接蓝牙棒没启用成功：请用户拔下重插后再点「扫描」；同一次插入只自动尝试一次。 |
 
+> 「按了没反应」「时灵时不灵」这类需要**时间线**的问题，先让用户打开托盘菜单里的「调试日志（详细）」，
+> 复现一次后取 `<配置目录>/logs/trace.log`（Windows `%LOCALAPPDATA%\RemoteHub\logs`，Mac `~/Library/Application Support/RemoteHub/logs`）。
+> 事件含义与读法见 [docs/DEBUG-TRACE.md](docs/DEBUG-TRACE.md)：`key_rx` 证明按键到了 App，`hook` 证明物理键是否被吞，
+> `inject_ok` 的 `fg=`/`self_il=` 用来判断注入是否被 UIPI 静默拦截。
+
 ## 4. 先判断遥控器属于哪一类
 
 App「复制给 AI 的求助」里有「遥控器类型：第 N 类」时直接用它；没有就按下面的顺序问用户，每次只问一个问题。四类的完整说明、实测机与各平台状态见 [docs/REMOTE-TYPES.md](docs/REMOTE-TYPES.md)。

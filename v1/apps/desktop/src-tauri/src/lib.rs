@@ -1349,6 +1349,14 @@ fn build_tray_menu(app: &AppHandle) -> tauri::Result<Menu<tauri::Wry>> {
     menu.append(&PredefinedMenuItem::separator(app)?)?;
 
     menu.append(&MenuItem::with_id(app, "tray_settings", "通用设置", true, None::<&str>)?)?;
+    menu.append(&CheckMenuItem::with_id(
+        app,
+        "tray_trace",
+        "调试日志（详细）",
+        true,
+        remotehub_core::trace::level() != remotehub_core::trace::TraceLevel::Off,
+        None::<&str>,
+    )?)?;
     #[cfg(target_os = "macos")]
     {
         let perms = Submenu::with_id(app, "tray_perms", "权限设置", true)?;
@@ -1474,6 +1482,25 @@ fn handle_tray_menu_event(app_h: &AppHandle, id: &str) {
     match id {
         "tray_show" => show_main_window(app_h),
         "tray_settings" | "tray_settings_status" => emit_navigate(app_h, "settings"),
+        "tray_trace" => {
+            use remotehub_core::trace::TraceLevel;
+            let next = if remotehub_core::trace::level() == TraceLevel::Off {
+                TraceLevel::Debug
+            } else {
+                TraceLevel::Off
+            };
+            remotehub_core::trace::set_level(next);
+            let message = if next == TraceLevel::Off {
+                "调试日志已关闭".to_string()
+            } else {
+                remotehub_core::trace::trace_path().map_or_else(
+                    || "调试日志已开启，但日志文件不可写".to_string(),
+                    |path| format!("调试日志已开启（详细）：{}", path.display()),
+                )
+            };
+            emit_notifications(app_h, vec![UiNotification::Toast { message, is_error: false }]);
+            refresh_tray_menu(app_h);
+        }
         "tray_onboarding" => emit_navigate(app_h, "onboarding"),
         "tray_update" => emit_navigate(app_h, "update"),
         "tray_perm_accessibility" | "tray_perm_input" => {
@@ -1555,6 +1582,29 @@ fn handle_tray_menu_event(app_h: &AppHandle, id: &str) {
 #[tauri::command(async)]
 fn get_source_status(state: State<'_, LiveRuntime>) -> remotehub_core::source::SourceStatus {
     state.engine.lock_ok().status.clone()
+}
+
+/// Current debug-trace level and the file it writes to (empty path when not writable).
+///
+/// The trace is a shipping feature: it stays compiled in and costs one atomic load per call site
+/// when off. This command lets the UI (or a support script) turn it on without a rebuild.
+#[tauri::command(async)]
+fn debug_trace_state() -> serde_json::Value {
+    serde_json::json!({
+        "level": remotehub_core::trace::level().label(),
+        "path": remotehub_core::trace::trace_path()
+            .map(|path| path.display().to_string())
+            .unwrap_or_default(),
+    })
+}
+
+/// Turn the debug trace on (`debug`/`info`/`warn`) or off, and persist the choice for the next run.
+#[tauri::command(async)]
+fn set_debug_trace(level: String) -> Result<serde_json::Value, String> {
+    let parsed = remotehub_core::trace::TraceLevel::parse(&level)
+        .ok_or_else(|| format!("未知日志级别：{level}（可用 off/error/warn/info/debug）"))?;
+    remotehub_core::trace::set_level(parsed);
+    Ok(debug_trace_state())
 }
 
 /// 「重新检测」: re-arm exactly one receiver connection attempt. Collectors never retry a failed
@@ -3232,6 +3282,17 @@ pub fn run_mapping_e2e(config_dir: Option<PathBuf>) -> Result<(), String> {
 fn run_desktop(config_dir_override: Option<PathBuf>, start_hidden: bool, _mapping_e2e: bool) {
     let config_dir = config_dir_override.unwrap_or_else(default_config_dir);
     install_panic_log(&config_dir);
+    // Opt-in pipeline trace (off by default): env `REMOTEHUB_TRACE`, `<logs>/trace.level`, the tray
+    // toggle, or the `set_debug_trace` command. Shipping builds keep the code; only the level moves.
+    let trace_level = remotehub_core::trace::init(
+        &config_dir.join("logs"),
+        remotehub_core::trace::TraceLevel::Off,
+    );
+    remotehub_core::trace_log!(
+        remotehub_core::trace::TraceLevel::Info, "app_start",
+        "version" => env!("CARGO_PKG_VERSION"),
+        "level" => trace_level.label()
+    );
     #[cfg(target_os = "windows")]
     let win_platform = Arc::new(remotehub_hal_windows::WinPlatformBackend::new());
     #[cfg(target_os = "windows")]
@@ -3870,6 +3931,8 @@ fn run_desktop(config_dir_override: Option<PathBuf>, start_hidden: bool, _mappin
         })
         .invoke_handler(tauri::generate_handler![
             get_source_status,
+            debug_trace_state,
+            set_debug_trace,
             retry_connection,
             hud_report_size,
             start_wav_test,

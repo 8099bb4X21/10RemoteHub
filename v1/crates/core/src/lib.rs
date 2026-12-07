@@ -12,6 +12,7 @@ pub mod protocols;
 pub mod recovered_keys;
 pub mod source;
 pub mod system_ble_voice;
+pub mod trace;
 pub mod updater;
 
 pub use diagnostics::{CollectorStage, DiagnosticEvent, DiagnosticRing, ErrorReason};

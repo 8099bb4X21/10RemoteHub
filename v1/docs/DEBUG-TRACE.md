@@ -1,0 +1,89 @@
+# 调试日志（trace.log）：开关、事件表与排障手册
+
+> 目标：让「时灵时不灵」「按了没反应」这类只能靠猜的问题，变成一次复现就能定性的日志。
+> 常驻正式版：默认关闭，关闭时每个调用点只花一次原子读；不需要为了发版删代码。
+
+## 1. 开关（三种，任选）
+
+| 方式 | 操作 | 适用 |
+|---|---|---|
+| 托盘菜单 | 右键托盘图标 → 勾选「调试日志（详细）」；再点一次关闭 | 最终用户、现场排障 |
+| Tauri 命令 | `set_debug_trace("debug"\|"info"\|"warn"\|"off")`，`debug_trace_state()` 查看当前级别与文件路径 | 设置页控件、自动化脚本 |
+| 环境变量 / 标记文件 | 启动前设置 `REMOTEHUB_TRACE=debug`；或把 `debug` 写进 `<配置目录>/logs/trace.level` | 启动即崩、拿不到托盘的情况 |
+
+- 级别：`off` < `error` < `warn` < `info` < `debug`；写上层的级别会包含下层的全部事件。
+- 托盘与命令会立刻生效并写入 `trace.level`，下次启动保持；环境变量优先级最高。
+- 默认建议用 `debug`：它才会记录钩子判决（`hook`）和原始输入丢弃原因（`key_raw_drop`），这两类正是「按键丢了」的关键证据。
+
+## 2. 文件位置与轮转
+
+- `<配置目录>/logs/trace.log`
+  - Windows：`%LOCALAPPDATA%\RemoteHub\logs\trace.log`
+  - macOS：`~/Library/Application Support/RemoteHub/logs/trace.log`
+- 超过 4 MiB 轮转为 `trace.log.1`（只保留一份历史）。
+- 「通用设置 → 导出日志」会把整个 `logs` 目录打包，`trace.log` 自动包含在内，无需单独收集。
+
+## 3. 一行日志长什么样
+
+```
+ts=1796433271.957 utc=12:34:31.957 thread=remotehub-tick level=INFO event=inject_ok op=tap fg=exe=explorer.exe pid=4321 il=medium self_il=medium mods=lwin=0 rwin=0 ...
+```
+
+- `thread=` 区分按键线程、tick 线程、UI 线程；同一时刻多线程写文件时用 `try_lock`，忙则丢行，绝不阻塞按键或音频。
+- `fg=` 是**注入那一刻**的前台进程画像：`exe` 只有文件名，`il` 是完整性级别，`self_il` 是本进程级别。`SendInput` 被 UIPI 静默拦截时不会有错误码，这一栏是唯一线索。
+- `mods=` 记录注入后 LWin/RWin/Ctrl/Alt/Shift 的按下状态，用于抓「Win 键卡住」。
+
+## 4. 事件表
+
+| event | 级别 | 出现在 | 关键字段与含义 |
+|---|---|---|---|
+| `app_start` | info | 启动 | `version`、当前 `level` |
+| `key_rx` | info | Raw Input 线程 | `trigger`、`down`、`device`：**按键真正进入 App** |
+| `key_raw_drop` | warn/debug | Raw Input 线程 | `reason=not_accepted_device`（不是当前遥控器）/ `held_without_release`（上一次 key-up 丢了，之后这颗键全被去重吃掉）/ `unmapped_scan`（HID 用法没映射到键名）/ `up_without_down` / `still_held_elsewhere` |
+| `hook` | debug | 低级键盘钩子 | `verdict=remote_swallow`（物理键被吞）/ `other_pass`（放行）/ `no_correlation`（raw input 没及时到，物理键泄漏给前台程序） |
+| `key_in` | info | 引擎入口 | `trigger`、`down`、`source` |
+| `button` | info | 命中按键后 | `id`、`name`、`down`、`configured`、`layer`、`tap/double/long` 动作详情 |
+| `engine_skip` | warn/debug | 执行前 | `reason=paused / source_not_active / no_active_remote_or_profile / button_not_mapped / button_not_configurable / overlay_consumed / learn_target_mismatch` |
+| `action` | info | 执行动作 | `owner`、`what`（动作类型与参数，文本只有形状） |
+| `action_error` | warn | 动作失败 | `owner`、`what`、`err`（会同时弹 Toast） |
+| `inject_ok` | debug | 每次注入 | `op=tap/send/media/text/mouse...`、`fg`、`mods` |
+| `inject_partial` | warn | 部分事件被拒 | `want`、`sent` |
+| `inject_fail` | warn | `SendInput` 返回 0 | `err`、`fg`、`mods`（通常 UIPI 或前台线程拒绝输入） |
+| `tap_keys` / `send_keys` / `type_text` / `send_media` | debug/info | 注入前 | 输出的键名、是否走 Alt 慢路径；文本只记 `shape=len=.. lines=..` |
+| `fg_change` | debug | 每 400 ms 轮询 | `from` → `to`：应用层与「前台是谁」相关问题的证据 |
+| `suppress_sync` | debug | 配置/遥控器变化 | 监听的设备数、被吞的触发键数 |
+| `device_arrived` / `device_removed` | debug/warn | 设备插拔 | `handle`、移除时还按着的键数 |
+
+## 5. 隐私边界（必须保持）
+
+- 不写按键**文本内容**、剪贴板、音频、完整用户路径；
+- 文本动作只写 `len=` 与 `lines=`；
+- 进程只写可执行文件名（如 `explorer.exe`），不写完整路径；
+- 设备只写 `传输:VID:PID`（如 `os_hid_usb:1915:1025`）与句柄号，不写设备实例路径；
+- 因此 `trace.log` 可以随「导出日志」一起交给他人排查。
+
+## 6. 用 trace.log 定位一次「按键不灵」
+
+1. 打开托盘「调试日志（详细）」。
+2. 复现一次：按 3 次不灵的键。
+3. 打开 `%LOCALAPPDATA%\RemoteHub\logs\trace.log`，按时间顺序看：
+
+| 看到什么 | 结论 |
+|---|---|
+| 有 `key_rx`，没有 `button` | 引擎侧丢的：看中间的 `engine_skip` 原因 |
+| 有 `key_rx` + `button` + `action` + `inject_ok`，但前台没反应 | 注入被系统丢弃：看 `inject_ok` 的 `fg=`/`self_il=`，对照 UIPI |
+| `inject_fail` | `SendInput` 明确失败，通常前台是高完整性进程 |
+| 只有 `key_raw_drop reason=held_without_release` | key-up 丢了，`held_keys` 去重把后续按键吃掉 |
+| 只有 `hook verdict=no_correlation` | raw input 比钩子晚到，物理键泄漏给前台程序（例如资源管理器弹出右键菜单） |
+| 连 `key_rx` 都没有 | 采集侧：设备没被接受（`not_accepted_device`）或设备掉了（`device_removed`） |
+
+## 7. 代码位置
+
+| 位置 | 内容 |
+|---|---|
+| `crates/core/src/trace.rs` | 级别、开关、文件写入、轮转、脱敏、`trace_log!` 宏 |
+| `crates/hal-windows/src/win_hid_live.rs` | `key_rx` / `key_raw_drop` / `hook` / 设备插拔 |
+| `crates/hal-windows/src/win_keys.rs` | 注入前后的 `fg`/`mods`/返回码 |
+| `crates/hal-windows/src/win_fg.rs` | 前台进程、完整性级别、修饰键状态快照 |
+| `crates/runtime/src/engine.rs` | `button` / `engine_skip` / `action` / `action_error` / `fg_change` |
+| `apps/desktop/src-tauri/src/lib.rs` | 初始化、托盘开关、`set_debug_trace` 命令 |

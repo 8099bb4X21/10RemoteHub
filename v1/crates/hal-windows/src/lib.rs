@@ -9,6 +9,8 @@ pub mod wasapi;
 pub mod win_audio;
 pub mod win_backend;
 pub mod win_chat_focus;
+#[cfg(target_os = "windows")]
+pub mod win_fg;
 pub mod win_hid_live;
 pub mod win_keys;
 pub mod win_uia;

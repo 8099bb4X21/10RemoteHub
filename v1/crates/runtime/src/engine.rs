@@ -14,6 +14,8 @@ use remotehub_core::model::{
 use remotehub_core::nine_key::PinyinDictionary;
 use remotehub_core::protocols::VoiceProtocolId;
 use remotehub_core::source::{ChannelHealth, HealthCode, SourceEvent, SourceStatus, TransportKind};
+use remotehub_core::trace::TraceLevel;
+use remotehub_core::trace_log;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::path::PathBuf;
@@ -21,6 +23,24 @@ use std::sync::Arc;
 
 fn learned_key_default_down() -> bool {
     true
+}
+
+/// Privacy-safe one-line description of an action for the debug trace.
+///
+/// Text keeps only its shape (`len=.. lines=..`), never the content; file paths and application
+/// locators are not repeated, because the exported trace leaves the machine.
+fn action_trace_detail(action: &Action) -> String {
+    match action {
+        Action::Shortcut { keys } => format!("shortcut:{}", keys.join("+")),
+        Action::Common { target } => format!("common:{target}"),
+        Action::Hold { keys, target } => format!("hold:{target:?}:{}", keys.join("+")),
+        Action::Text { text, .. } => {
+            format!("text:{}", remotehub_core::trace::text_shape(text))
+        }
+        Action::Macro { steps, .. } => format!("macro:steps={}", steps.len()),
+        Action::Grid { cells, .. } => format!("grid:cells={}", cells.len()),
+        other => other.kind_str().to_string(),
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1348,6 +1368,11 @@ impl RuntimeEngine {
         if self.foreground_app == app_id {
             return;
         }
+        trace_log!(
+            TraceLevel::Debug, "fg_change",
+            "from" => self.foreground_app.as_deref().unwrap_or("-"),
+            "to" => app_id.as_deref().unwrap_or("-")
+        );
         self.foreground_app = app_id;
         self.drop_idle_gestures();
         if self.paused || self.learn_mode {
@@ -1401,6 +1426,12 @@ impl RuntimeEngine {
         for &(v, p) in &next_devices {
             let _ = platform.sync_suppressed_keys(v, p, &triggers);
         }
+        trace_log!(
+            TraceLevel::Debug, "suppress_sync",
+            "devices" => next_devices.len(),
+            "triggers" => triggers.len(),
+            "removed" => self.suppressed_devices.len().saturating_sub(next_devices.len())
+        );
         self.suppressed_devices = next_devices;
     }
 
@@ -1705,6 +1736,12 @@ impl RuntimeEngine {
                 down,
                 raw_packet,
             } => {
+                trace_log!(
+                    TraceLevel::Info, "key_in",
+                    "trigger" => &trigger,
+                    "down" => down,
+                    "source" => source_id.unwrap_or("-")
+                );
                 if self.learn_mode {
                     if self.source_matches_learn_target(source_id, raw_packet.as_ref()) {
                         notes.push(UiNotification::LearnedKey {
@@ -1712,13 +1749,30 @@ impl RuntimeEngine {
                             down,
                             raw_packet,
                         });
+                    } else {
+                        trace_log!(
+                            TraceLevel::Debug, "engine_skip",
+                            "reason" => "learn_target_mismatch",
+                            "trigger" => &trigger
+                        );
                     }
                     return (None, notes);
                 }
                 if !self.source_matches_key(source_id) {
+                    trace_log!(
+                        TraceLevel::Warn, "engine_skip",
+                        "reason" => "source_not_active",
+                        "trigger" => &trigger,
+                        "source" => source_id.unwrap_or("-")
+                    );
                     return (None, notes);
                 }
                 if self.paused {
+                    trace_log!(
+                        TraceLevel::Debug, "engine_skip",
+                        "reason" => "paused",
+                        "trigger" => &trigger
+                    );
                     // While paused, never fire new actions, but allow key-up to cleanly release any residual holds/repeats.
                     if !down {
                         self.active_repeat = None;
@@ -2133,7 +2187,14 @@ impl RuntimeEngine {
         notes: &mut Vec<UiNotification>,
     ) -> Option<bool> {
         let (remote_clone, eff_btn, layer_name) = {
-            let (remote, profile) = self.active_remote_and_profile()?;
+            let Some((remote, profile)) = self.active_remote_and_profile() else {
+                trace_log!(
+                    TraceLevel::Warn, "engine_skip",
+                    "reason" => "no_active_remote_or_profile",
+                    "trigger" => trigger
+                );
+                return None;
+            };
             let raw_btn = profile
                 .buttons
                 .iter()
@@ -2154,8 +2215,23 @@ impl RuntimeEngine {
                     } else {
                         None
                     }
-                })?;
+                });
+            let Some(raw_btn) = raw_btn else {
+                trace_log!(
+                    TraceLevel::Warn, "engine_skip",
+                    "reason" => "button_not_mapped",
+                    "trigger" => trigger,
+                    "profile" => &profile.id
+                );
+                return None;
+            };
             if !raw_btn.configurable() {
+                trace_log!(
+                    TraceLevel::Warn, "engine_skip",
+                    "reason" => "button_not_configurable",
+                    "trigger" => trigger,
+                    "button" => &raw_btn.id
+                );
                 return None;
             }
             let layer = self.active_app_layer(remote, profile);
@@ -2171,6 +2247,17 @@ impl RuntimeEngine {
             || !eff_btn.double_action.is_none()
             || !eff_btn.long_action.is_none()
             || is_voice_btn;
+        trace_log!(
+            TraceLevel::Info, "button",
+            "id" => &eff_btn.id,
+            "name" => &eff_btn.name,
+            "down" => down,
+            "configured" => configured,
+            "layer" => layer_name.as_deref().unwrap_or("-"),
+            "tap" => action_trace_detail(&eff_btn.action),
+            "double" => action_trace_detail(&eff_btn.double_action),
+            "long" => action_trace_detail(&eff_btn.long_action)
+        );
         notes.push(UiNotification::KeyPressed {
             button_id: eff_btn.id.clone(),
             button_name: eff_btn.name.clone(),
@@ -2293,6 +2380,12 @@ impl RuntimeEngine {
         if self.overlays.is_open() {
             let (consumed, effect) = self.overlays.handle_button(&eff_btn, down, now_ms);
             if consumed {
+                trace_log!(
+                    TraceLevel::Debug, "engine_skip",
+                    "reason" => "overlay_consumed",
+                    "button" => &eff_btn.id,
+                    "down" => down
+                );
                 notes.push(UiNotification::HudChanged(self.hud_snapshot()));
                 self.handle_overlay_effect(effect, now_ms, platform, notes);
                 return None;
@@ -2666,7 +2759,18 @@ impl RuntimeEngine {
         platform: &dyn PlatformBackend,
         notes: &mut Vec<UiNotification>,
     ) {
+        trace_log!(
+            TraceLevel::Info, "action",
+            "owner" => owner_id,
+            "what" => action_trace_detail(action)
+        );
         if let Err(err) = self.execute_action_inner(owner_id, action, now_ms, platform, notes) {
+            trace_log!(
+                TraceLevel::Warn, "action_error",
+                "owner" => owner_id,
+                "what" => action_trace_detail(action),
+                "err" => &err
+            );
             notes.push(UiNotification::Toast {
                 message: err.clone(),
                 is_error: true,
@@ -2685,8 +2789,19 @@ impl RuntimeEngine {
         platform: &dyn PlatformBackend,
         notes: &mut Vec<UiNotification>,
     ) -> Result<(), String> {
+        trace_log!(
+            TraceLevel::Info, "action",
+            "owner" => owner_id,
+            "what" => action_trace_detail(action)
+        );
         let res = self.execute_action_inner(owner_id, action, now_ms, platform, notes);
         if let Err(ref err) = res {
+            trace_log!(
+                TraceLevel::Warn, "action_error",
+                "owner" => owner_id,
+                "what" => action_trace_detail(action),
+                "err" => err
+            );
             notes.push(UiNotification::Toast {
                 message: err.clone(),
                 is_error: true,
