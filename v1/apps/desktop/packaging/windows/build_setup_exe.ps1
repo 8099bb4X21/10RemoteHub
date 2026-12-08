@@ -10,6 +10,7 @@
 param(
     [string]$OutDir = "",
     [string]$VbCableZip = "",
+    [string]$PkgVersion = "",
     # CI builds validate compilation through the build itself; the full workspace test gate is slow
     # and needs hardware a hosted runner does not have, so it can be skipped explicitly.
     [switch]$SkipTests
@@ -17,13 +18,19 @@ param(
 
 $ErrorActionPreference = "Stop"
 
-$PkgVersion = "1.0.0-alpha.59"
 $VbCableUrl = "https://download.vb-audio.com/Download_CABLE/VBCABLE_Driver_Pack45.zip"
 $VbCableExpectedSha256 = "b950e39f01af1d04ea623c8f6d8eb9b6ea5c477c637295fabf20631c85116bfb"
 
 $ScriptDir = Split-Path -Parent $MyInvocation.MyCommand.Path
 $DesktopDir = (Resolve-Path (Join-Path $ScriptDir "..\..")).Path
 $V1Dir = (Resolve-Path (Join-Path $DesktopDir "..\..")).Path
+if (-not $PkgVersion) {
+    $TauriConf = Get-Content (Join-Path $DesktopDir "src-tauri\tauri.conf.json") -Raw | ConvertFrom-Json
+    $PkgVersion = [string]$TauriConf.version
+    if ([string]::IsNullOrWhiteSpace($PkgVersion)) {
+        throw "tauri.conf.json version is empty"
+    }
+}
 if (-not $OutDir) {
     $OutDir = Join-Path $V1Dir "dist-win"
 }

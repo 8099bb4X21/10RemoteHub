@@ -49,19 +49,19 @@
 
 ## 下载与安装
 
-从 **本仓库** 的 GitHub Actions 构建产物下载：
+优先从 **本仓库 Releases** 下载：
 
-<https://github.com/8099bb4X21/10RemoteHub_USB_DouBao/actions/workflows/build-windows.yml>
+<https://github.com/8099bb4X21/10RemoteHub_USB_DouBao/releases>
 
-打开最新一次成功的 `build-windows` 运行，在页面底部下载 Artifact `10RemoteHub-win-x64-setup`，解压后运行其中的 `10RemoteHub-<版本>-win-x64-Setup.exe`。
+发版 tag 形如 `v1.0.0-alpha.59-20261208`，Release 标题为 `10RemoteHub 1.0.0-alpha.59（测试版，2026-12-08）`；安装包文件名沿用上游格式 `10RemoteHub-<版本>-win-x64-Setup.exe`。
+
+如果对应日期还没有 Release，可在 Actions 的 `build-windows` 或 `release-windows` 运行里下载 Artifact `10RemoteHub-win-x64-setup`。
 
 - 仅提供 Windows x64 安装包；
 - 安装包未签名，Windows 提示时选择「更多信息 → 仍要运行」；
 - 安装包会一并安装 VB-CABLE 虚拟麦克风、补键组件和驱动助手；
 - 首次使用前请阅读安装器的「安装说明」同意页。
 
-> 本仓库目前不在 Releases 发布安装包；如果以后新增 Release，以本仓库页面为准。
->
 > 不要从上游 Releases 下载后直接套用本 README 的按键说明：上游包不包含本分支的 WinUHid、`Ctrl + Shift` 快捷键和静默自启改动。
 
 ## 快速设置
@@ -76,15 +76,27 @@
 5. 切换输入法：在「按键映射」里选中一颗键 → 动作选「快捷键」→ 录制 `Ctrl + Shift`；
 6. 开机自启：在「通用设置」打开「登录后自动启动」，新写入的启动项会带 `--start-hidden`。
 
-## 构建
+## 构建与发版
 
-本仓库的 Windows 安装包由 GitHub Actions 自动构建：
+本仓库有两个 Windows 工作流：
+
+| 工作流 | 触发方式 | 作用 |
+|---|---|---|
+| `build-windows.yml` | 手动 `workflow_dispatch` | 只编译，安装包在本次 Run 的 Artifacts 里，不发版 |
+| `release-windows.yml` | 手动 `workflow_dispatch` | 编译并创建 GitHub Release；发版日期默认用中国时区今天，可手动指定 |
+
+推送代码不会自动触发编译。需要构建时到 Actions 手动运行对应工作流。
+
+发版命名：
 
 ```text
-.github/workflows/build-windows.yml
+tag:   v<版本>-<YYYYMMDD>       例如 v1.0.0-alpha.59-20261208
+title: 10RemoteHub <版本>（测试版，YYYY-MM-DD）
 ```
 
-推送 `main` 后会生成 Windows x64 安装包。本地构建和完整开发说明见：
+同一天需要重复发版时，在 `release-windows` 的 `tag_suffix` 里填 `-2` 之类的后缀。
+
+本地构建和完整开发说明见：
 
 - [v1/README.md](v1/README.md)
 - [v1/ARCHITECTURE.md](v1/ARCHITECTURE.md)

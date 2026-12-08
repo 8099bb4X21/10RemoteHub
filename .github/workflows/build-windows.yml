@@ -1,11 +1,10 @@
 name: build-windows
 
-# 每次推送到 main 自动出一份 Windows NSIS 安装包，产物挂在本次 Run 的 Artifacts 里。
-# 只编译不发布：不打 tag、不动 Releases，正式发版仍走本地 build_setup_exe.ps1。
+# 手动触发：只编译，产物在本次 Run 的 Artifacts 里，不发版。
+# 需要发版时运行 release-windows.yml。
+# 不在 push 时自动构建：避免文档/工作流提交也触发编译。
 
 on:
-  push:
-    branches: [main]
   workflow_dispatch:
 
 permissions:
@@ -17,53 +16,6 @@ concurrency:
 
 jobs:
   setup-exe:
-    runs-on: windows-latest
-    timeout-minutes: 240
-    steps:
-      - name: Checkout
-        uses: actions/checkout@v4
-
-      - name: Install pnpm
-        uses: pnpm/action-setup@v4
-        with:
-          version: 10
-
-      - name: Install Node
-        uses: actions/setup-node@v4
-        with:
-          node-version: 22
-          cache: pnpm
-          cache-dependency-path: v1/apps/desktop/pnpm-lock.yaml
-
-      - name: Install Rust
-        uses: dtolnay/rust-toolchain@stable
-        with:
-          targets: x86_64-pc-windows-msvc
-
-      - name: Cache Rust build
-        uses: Swatinem/rust-cache@v2
-        with:
-          workspaces: |
-            v1 -> target
-            v1/apps/desktop/src-tauri -> target
-
-      - name: Show toolchain
-        shell: pwsh
-        run: |
-          rustc --version
-          cargo --version
-          node --version
-          pnpm --version
-
-      # 托管 runner 没有真实音频/HID 设备，跳过 workspace 测试门禁；编译本身仍会验证所有 crate。
-      - name: Build NSIS installer
-        shell: pwsh
-        run: ./v1/apps/desktop/packaging/windows/build_setup_exe.ps1 -SkipTests
-
-      - name: Upload installer
-        uses: actions/upload-artifact@v4
-        with:
-          name: 10RemoteHub-win-x64-setup
-          path: v1/dist-win/*.exe
-          if-no-files-found: error
-          retention-days: 30
+    uses: ./.github/workflows/build-windows-reusable.yml
+    permissions:
+      contents: read

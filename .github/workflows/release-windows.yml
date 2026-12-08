@@ -1,0 +1,148 @@
+name: release-windows
+
+# 手动触发：编译 Windows NSIS 安装包，并创建 GitHub Release。
+#
+# 命名规则（跟随上游，追加本仓库发版日期）：
+#   tag:   v<version>-<YYYYMMDD>      例如 v1.0.0-alpha.59-20261208
+#   title: 10RemoteHub <version>（测试版，YYYY-MM-DD）
+#
+# 同一天需要重复发版时，填写 tag_suffix（例如 -2），避免 tag 冲突。
+
+on:
+  workflow_dispatch:
+    inputs:
+      release_date:
+        description: "发版日期 YYYY-MM-DD；留空使用中国时区今天"
+        required: false
+        default: ""
+      tag_suffix:
+        description: "同一天重复发版时追加到 tag 的后缀，例如 -2"
+        required: false
+        default: ""
+      draft:
+        description: "创建为草稿（不公开）"
+        type: boolean
+        default: false
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-windows
+  cancel-in-progress: false
+
+jobs:
+  build:
+    uses: ./.github/workflows/build-windows-reusable.yml
+    permissions:
+      contents: read
+
+  release:
+    needs: build
+    runs-on: windows-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Download installer artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: 10RemoteHub-win-x64-setup
+          path: dist
+
+      - name: Compute release metadata
+        id: meta
+        shell: pwsh
+        env:
+          RELEASE_DATE_INPUT: ${{ inputs.release_date }}
+          TAG_SUFFIX_INPUT: ${{ inputs.tag_suffix }}
+        run: |
+          $ErrorActionPreference = "Stop"
+          $configPath = "v1/apps/desktop/src-tauri/tauri.conf.json"
+          $version = (Get-Content $configPath -Raw | ConvertFrom-Json).version
+          if ([string]::IsNullOrWhiteSpace($version)) {
+            throw "version missing from $configPath"
+          }
+
+          $date = ([string]$env:RELEASE_DATE_INPUT).Trim()
+          if ([string]::IsNullOrWhiteSpace($date)) {
+            $tz = [System.TimeZoneInfo]::FindSystemTimeZoneById("China Standard Time")
+            $date = [System.TimeZoneInfo]::ConvertTimeFromUtc([DateTime]::UtcNow, $tz).ToString("yyyy-MM-dd")
+          }
+          if ($date -notmatch '^\d{4}-\d{2}-\d{2}$') {
+            throw "release_date must be YYYY-MM-DD"
+          }
+
+          $suffix = ([string]$env:TAG_SUFFIX_INPUT).Trim()
+          if ($suffix -and $suffix -notmatch '^-[0-9A-Za-z.-]+$') {
+            throw "tag_suffix must start with '-' and contain only letters, digits, dot or hyphen"
+          }
+
+          $tag = "v$version-" + $date.Replace("-", "") + $suffix
+          $title = "10RemoteHub $version（测试版，$date）"
+          if ($suffix) {
+            $title = "$title $suffix"
+          }
+
+          Add-Content -Path $env:GITHUB_OUTPUT -Value "version=$version"
+          Add-Content -Path $env:GITHUB_OUTPUT -Value "date=$date"
+          Add-Content -Path $env:GITHUB_OUTPUT -Value "tag=$tag"
+          Add-Content -Path $env:GITHUB_OUTPUT -Value "title=$title"
+          Write-Host "tag=$tag"
+          Write-Host "title=$title"
+
+      - name: Prepare release files
+        shell: pwsh
+        env:
+          VERSION: ${{ steps.meta.outputs.version }}
+          RELEASE_DATE: ${{ steps.meta.outputs.date }}
+        run: |
+          $ErrorActionPreference = "Stop"
+          $exe = Get-ChildItem "dist" -Filter "*.exe" -File | Select-Object -First 1
+          if (-not $exe) {
+            throw "installer exe not found in downloaded artifact"
+          }
+
+          $hash = (Get-FileHash $exe.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
+          "$hash  $($exe.Name)" | Set-Content "dist/SHA256SUMS.txt" -Encoding ascii
+          Copy-Item "v1/apps/desktop/src-tauri/resources/THIRD_PARTY_NOTICES.txt" "dist/THIRD_PARTY_NOTICES.txt" -Force
+
+          $notes = @(
+            "## 10RemoteHub_USB_DouBao",
+            "",
+            "本版本基于上游 10RemoteHub $env:VERSION，构建日期：$env:RELEASE_DATE。",
+            "",
+            "- 重点适配：2.4G USB 接收器语音遥控器 1915:1025",
+            "- 本分支包含：WinUHid 虚拟 HID 注入、MI_02 键盘接管、System Control 电源键、Ctrl+Shift 快捷键、静默开机自启",
+            "- 安装包：``$($exe.Name)``",
+            "- SHA-256：``$hash``",
+            "",
+            "完整说明见 [README](https://github.com/${{ github.repository }}/blob/main/README.md)。安装包未签名，Windows 提示时选择「更多信息 → 仍要运行」。"
+          )
+          $notes | Set-Content "dist/release-notes.md" -Encoding utf8
+
+      - name: Create GitHub Release
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.meta.outputs.tag }}
+          TITLE: ${{ steps.meta.outputs.title }}
+          DRAFT: ${{ inputs.draft }}
+        run: |
+          $ErrorActionPreference = "Stop"
+          $exe = Get-ChildItem "dist" -Filter "*.exe" -File | Select-Object -First 1
+          $files = @(
+            $exe.FullName,
+            (Resolve-Path "dist/SHA256SUMS.txt").Path,
+            (Resolve-Path "dist/THIRD_PARTY_NOTICES.txt").Path
+          )
+          $ghArgs = @("release", "create", $env:TAG) + $files + @(
+            "--repo", "${{ github.repository }}",
+            "--title", $env:TITLE,
+            "--notes-file", (Resolve-Path "dist/release-notes.md").Path,
+            "--target", "${{ github.sha }}"
+          )
+          if ($env:DRAFT -eq "true") {
+            $ghArgs += "--draft"
+          }
+          gh @ghArgs
