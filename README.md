@@ -29,18 +29,40 @@
 
 | 改动 | 说明 |
 |---|---|
-| **WinUHid 虚拟 HID 注入** | 优先用虚拟键盘/Consumer 设备发送按键，而不是 `SendInput`。豆包等会忽略注入事件的输入法可以把这些按键当成真实键盘输入。 |
+| **WinUHid 虚拟 HID 注入** | 优先用虚拟键盘/Consumer 设备发送按键，而不是 `SendInput`。豆包输入法等会忽略注入事件，虚拟 HID 可以让它把这些按键当成真实键盘输入。 |
 | **MI_02 键盘接口接管** | Windows 上把这只接收器的 boot 键盘接口绑定到 WinUSB，由 App 直接读取方向键、OK、返回等，避免按键同时泄漏给系统。 |
 | **System Control 电源键** | 直接读取 `MI_03` 的 System Control 集合，电源键可以学习和映射。 |
 | **快捷键支持纯修饰键组合** | 「快捷键」动作可以录制 `Ctrl + Shift`、`Alt + Shift` 这类没有主键的组合，用于切换输入法。 |
 | **静默开机自启** | 开机自启项带 `--start-hidden`，启动后驻留托盘，不弹出主窗口；旧自启项会自动迁移。 |
-| **Windows 自动构建** | 每次推送 `main` 由 GitHub Actions 构建 Windows 安装包。 |
+| **Windows 构建/发版** | 手动运行 `build-windows`（只编译）或 `release-windows`（编译并发版），push 不会自动编译。 |
+
+> **豆包输入法必须使用 WinUHid，不是可选项。** 安装包只包含 `WinUHid.dll` 和 App 的接入代码，**不包含 WinUHid 的 Windows 驱动**。
+> 已经装过 WinUHid 驱动的电脑（例如当前这台，系统里有 `WinUHid Virtual HID Enumerator`）装完即可直接用；
+> 全新电脑需要先单独安装一次 WinUHid 驱动，否则 App 会回退到 `SendInput`，豆包输入法会不响应。
+
+### 安装 WinUHid 驱动（Windows 10 / 新电脑必做）
+
+1. 打开 WinUHid Windows 10 兼容版发布页：  
+   <https://github.com/8099bb4X21/WinUHid/releases/tag/umdf-2.23>
+2. 下载 `WinUHid_Win10_2.23.zip`；
+3. 解压到**不含中文**的路径（例如 `C:\WinUHid`）；
+4. 右键 `Run-Install.cmd` → **以管理员身份运行**，看到 `Result: OK`；
+5. 双击 `Run-Status.cmd`，确认输出 `device reachable`；
+6. 打开 10RemoteHub，确认 `trace.log` 里有 `uhid_ready devices=2`。
+
+适用 Windows 10 1709 及以上（含 19045 / 22H2）。驱动包证书指纹：
+
+```text
+9946D2514F32DC2A4115C280B8DE1A14ABBA72D7
+```
+
+可用 `certutil -dump WinUHidPublisher.cer` 核对。`Run-Install.cmd` 失败时，先确认解压路径不含中文并且是以管理员身份运行。
 
 ## 已验证的内容
 
 - 这只 `1915:1025` 接收器的按键可以通过接管后的 `MI_02` 读取；
 - 语音键 `hid:12:207` 可以触发映射；
-- 配合 WinUHid 后，豆包可以接收语音键注入（不再依赖 `SendInput`）；
+- 配合 WinUHid 后，豆包输入法可以接收语音键注入（不再依赖 `SendInput`）；
 - 电源键 `hid:1:129` 可以学习和保存；
 - 快捷键动作可以保存 `Ctrl + Shift` 并调用注入；
 - 开机自启会写入带 `--start-hidden` 的启动命令。
@@ -72,7 +94,7 @@
 4. 语音键：在「语音设置」里选择麦克风来源，并把语音输入法的唤起键设为与 App 一致；
    - 这只遥控器的麦克风在 Windows 中是「麦克风 (Mic Device)」；
    - 如果语音输入法使用系统默认麦克风，请把 Windows 默认输入设为它；
-   - 豆包建议保持 WinUHid 可用，不要设置 `REMOTEHUB_INJECT=sendinput`。
+   - **豆包输入法必须使用 WinUHid**；不要设置 `REMOTEHUB_INJECT=sendinput`。SendInput 下豆包输入法不会响应（新电脑先按上文「安装 WinUHid 驱动」装一次）。
 5. 切换输入法：在「按键映射」里选中一颗键 → 动作选「快捷键」→ 录制 `Ctrl + Shift`；
 6. 开机自启：在「通用设置」打开「登录后自动启动」，新写入的启动项会带 `--start-hidden`。
 
